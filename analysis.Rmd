@@ -1,0 +1,2598 @@
+---
+title: 'Report: Online Retail Segmentation'
+author: "Francesca Calcagno"
+date: "2025-09-04"
+output:
+  word_document: default
+  html_document: default
+  pdf_document: default
+---
+
+# 1. INTRODUCTION
+
+**The Online Retail dataset**, available on the UCI Machine Learning Repository (<https://archive.ics.uci.edu/dataset/502/online+retail+ii>), contains transactional data from a UK-based online store.
+The data cover the period from December 1, 2009 to December 9, 2011 and are stored in two Excel worksheets (Year 2009–2010 and Year 2010–2011). When combined, they yield over one million transactions made by customers from multiple countries.
+
+The dataset includes the following variables:
+
+- **InvoiceNo**: a unique identifier for each invoice. Invoices starting with “C” indicate a cancellation.
+
+- **StockCode**: a unique code assigned to each product.
+
+- **Description**: the product name or description.
+
+- **Quantity**: the number of items purchased (negative values indicate product returns).
+
+- **InvoiceDate**: the date and time of the transaction.
+
+- **UnitPrice**: the price of a single product (in British pounds).
+
+- **CustomerID**: a unique identifier assigned to each customer.
+
+- **Country**: the country of residence of the customer.
+
+Along with the existing variables, I decided to calculate and include five other variables:
+
+(i) We define **`TotalAmount`** as the product of `Quantity` and `UnitPrice`. It is the most immediate indicator of the economic dimension of the transaction: at the row level, it quantifies the value spent, and through simple aggregation, it allows us to measure the overall expenditure per invoice. Precisely because it is a deterministic combination of its components, we do not include `TotalAmount` in the PCA: including it together with `Quantity` and `UnitPrice` would introduce redundancy and linear dependence, altering the interpretation of the principal components.TotalAmount is great for understanding business in univariate. 
+
+(ii) **z_UnitPrice_in_SKU** represents how many standard deviations the unit price of that row differs from the “typical” price of the same product (StockCode/SKU).
+
+How to read the resulting number
+
+| z-value | Quick interpretation |
+|:--:|--|
+|  **0** | **Typical** price for that product (near the SKU mean). |
+| **+1** | **Higher** than usual (~1 σ above the mean). |
+| **+2** | **Unusually high** (e.g., price increase / premium list). |
+| **−1** | **Lower** than usual (light discount). |
+| **−2** | **Unusually low** (strong promo/discount). |
+| **±3 or beyond** | **Outlier**: very rare/extreme for that SKU. |
+
+(iii) **Seasonality** — `season_sin` and `season_cos` represents the seasonal/cyclical component of time. To encode it I transform the month from `InvoiceDate` into two numeric variables.
+Together they locate each observation on the unit circle of the year. Values are in \([-1,1]\) and preserve that December is close to January.
+
+- Each row has a pair \((\texttt{season\_sin}, \texttt{season\_cos})\) identifying its month:
+  - January → approx **(0.5, 0.866)**
+  - March → **(1, 0)**
+  - June → **(0, −1)**
+  - September → **(−1, 0)**
+  - December → **(0, 1)**
+- Plotted on a plane, months lie around a circle; adjacent months are near each other.
+
+(iiii) **qty_share_inv** measures the weight of a single line item in terms of units on the total invoice.
+The value ranges from 0 to 1, and by construction, the sum of the shares of all the lines in an invoice is equal to 1. A value close to 1 indicates that that line dominates the cart in terms of units; values close to 0 indicate an accessory item.
+I introduce it because, unlike Quantity (absolute) and price, qty_share_inv provides a relative indicator of cart composition: when a product is priced "low" or on sale, its share in units is likely to increase. For this reason, the variable tends to share variance with log_Quantity and the price anomaly (z_UnitPrice_in_SKU), helping to strengthen the common structure.
+
+
+## 1.2 Objectives of the Analysis 
+
+The objective of this report is to explore and analyze the Online Retail II dataset using a set of statistical and machine learning techniques, with the final goal of segmenting customers based on their purchasing behavior.
+The analysis will proceed in three main directions:
+
+First, a **Univariate Analysis** will be carried out to examine each variable individually. This step makes it possible to study the distribution of the main features, detect outliers and anomalies such as returns or cancellations, and evaluate data quality issues like missing values. By doing so, we obtain a first descriptive picture of the dataset and the customers it represents.
+
+Second, the report will apply **Principal Component Analysis (PCA)**, a statistical technique designed to reduce the dimensionality of the dataset while preserving as much information as possible. PCA allows us to summarize customer behavior using a smaller number of components, which facilitates the detection of underlying structures and relationships in the data. This step is particularly useful for simplifying the input space before applying clustering techniques.
+
+Finally, the study will focus on **Cluster Analysis**. This method groups customers according to similarities in their purchasing patterns, with the goal of uncovering hidden structures in the dataset. The identification of distinct customer segments provides valuable insights for business applications, such as targeted marketing, personalized promotions, and customer relationship management.
+
+
+## 1.1 Required libraries
+
+The libraries of the software application R used in the analysis are:
+```{r }
+
+library(readxl)
+library(dplyr)        
+library(lubridate)
+library(scales)
+library(stringr)
+library(fitdistrplus)
+library(ggplot2)      
+library(lubridate)    
+library(moments)     
+library(cluster)      
+library(factoextra)   
+library(psych)        
+library(gamlss)       
+library(ggcorrplot)   
+library(ggplot2)
+library(corrplot)
+library(FNN)
+library(tibble)
+library(knitr)
+library(NbClust)
+library(fpc) 
+library(forcats)
+library(mclust)
+library(factoextra)
+library(mixtools)
+```
+
+
+## 1.3 Data Import & Cleaning
+
+The dataset was imported from the Excel file data/online_retail_II.xlsx using the readxl package. Both worksheets (Year 2009–2010 and Year 2010–2011) were combined, and column headers were harmonized so that Invoice becomes InvoiceNo, Price becomes UnitPrice, and Customer ID becomes CustomerID. After import, the table comprises 1,067,371 observations and 8 variables. The variables InvoiceNo, StockCode, Description, and Country are stored as character strings; Quantity, UnitPrice, and CustomerID are numeric. The InvoiceDate field is correctly parsed as a POSIXct date–time variable.
+
+The descriptive summaries reveal several issues that must be addressed prior to the analysis. Specifically, CustomerID contains a large number of missing values (243,007 records), which prevents reliable customer-level analytics unless removed. The distribution of Quantity includes negative values (minimum –80,995), consistent with product returns, while UnitPrice shows both negative entries (minimum –53,594.36) and extreme positive values (maximum 38,970.00), likely due to credits or data entry anomalies. In addition, invoice cancellations are encoded by identifiers that begin with the letter “C” and should be excluded when constructing behavioral indicators.
+
+To establish a consistent analytical base, the cleaning steps are: (i) ensure that InvoiceDate is in POSIX date–time format; (ii) remove observations with missing CustomerID; (iii)remove exact sale–return pairs (same customer, SKU, unit price, absolute quantity, same day) whose net quantity equals zero. This includes an 80,995/−80,995 correction occurring within minutes. (iv)exclude cancellations (invoices starting with “C”) and filter out non-positive or zero values of UnitPrice; (v) drop exact duplicate records; and (vi) create new variables. 
+\
+```{r}
+excel_sheets("data/online_retail_II.xlsx")
+```
+
+```{r }
+sheets <- excel_sheets("data/online_retail_II.xlsx")
+online <- lapply(sheets, function(sh) read_excel("data/online_retail_II.xlsx", sheet = sh)) %>%
+  bind_rows()
+```
+
+
+```{r }
+online <- online %>%
+  rename(
+    InvoiceNo  = `Invoice`,
+    UnitPrice  = `Price`,
+    CustomerID = `Customer ID`
+  )
+
+```
+
+
+```{r }
+str(online)
+summary(online)
+head(online)
+```
+
+
+```{r}
+online <- online %>% mutate(InvoiceDate = ymd_hms(InvoiceDate))
+range(online$InvoiceDate, na.rm = TRUE)
+
+online <- online %>%
+  filter(!is.na(CustomerID))
+
+online<- online %>%
+  mutate( day = as.Date(InvoiceDate), abs_qty = abs(Quantity) ) %>% 
+  group_by(CustomerID, StockCode, UnitPrice, abs_qty, day, Country) %>% 
+  filter(sum(Quantity, na.rm = TRUE) != 0) %>% 
+  ungroup() %>%
+  dplyr::select(-abs_qty, -day)
+
+
+online <- online %>%
+  filter(!grepl("^C", InvoiceNo)) %>%
+  filter(UnitPrice > 0)
+
+online <- online %>%
+  distinct()
+
+```
+```{r}
+online <- online %>%
+  mutate(TotalAmount = Quantity * UnitPrice)
+
+online <- online %>%
+  group_by(StockCode) %>%
+  mutate(
+    .mu_sku = mean(UnitPrice, na.rm = TRUE),
+    .sd_sku = sd(UnitPrice,  na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    .sd_sku = na_if(.sd_sku, 0),
+    z_UnitPrice_in_SKU = (UnitPrice - .mu_sku) / .sd_sku,
+    z_UnitPrice_in_SKU = coalesce(z_UnitPrice_in_SKU, 0),     
+    z_UnitPrice_in_SKU = pmax(pmin(z_UnitPrice_in_SKU, 4), -4) 
+  ) %>%
+  dplyr::select(-.mu_sku, -.sd_sku) %>%
+   mutate(
+    month = month(InvoiceDate),                 
+    theta = 2*pi*month/12,
+    season_sin = sin(theta),
+    season_cos = cos(theta)
+  ) %>%
+  dplyr::select(-month, -theta) 
+
+
+online <- online %>%
+  mutate(line_total = Quantity*UnitPrice) %>%
+  group_by(InvoiceNo) %>%
+  mutate(qty_share_inv   = Quantity   / sum(Quantity,   na.rm=TRUE),
+         value_share_inv = line_total / sum(line_total, na.rm=TRUE)) %>%
+  ungroup()
+
+
+analysis_df   <- online
+```
+
+
+
+```{r}
+str(analysis_df)
+summary(analysis_df)
+```
+
+# 2. UNIVARIATE ANALYSIS
+
+This is the analysis of the single variables
+```{r}
+var_types <- tibble::tibble(
+  Variable = c(
+    "InvoiceNo", "StockCode", "Description",
+    "Quantity", "InvoiceDate", "UnitPrice",
+    "CustomerID", "Country", "TotalAmount","z_UnitPrice_in_SKU", "season_sin", "season_cos", ' qty_share_inv'
+  ),
+  Type = c(
+    "Identifier (categorical, high-cardinality)",
+    "Identifier (categorical, high-cardinality)",
+    "Text / free description",
+    "Numeric (discrete count)",
+    "Date–time (POSIXct)",
+    "Numeric (continuous, currency)",
+    "Identifier (categorical, high-cardinality)",
+    "Categorical (nominal)",
+    "Numeric (continuous, currency)",
+    "Numeric (continuous; standardized z-score within SKU)",
+    "Numeric (continuous; cyclical encoding of month: sin)",
+    "Numeric (continuous; cyclical encoding of month: cos)",
+    'Numeric (continuous)'
+  )
+)
+
+knitr::kable(var_types, col.names = c("**Variable**", "**Type**"))
+
+```
+### 2.1 Quantity
+
+Quantity records the number of product units in each order line. After cleaning, it measures the size of individual line items in valid transactions.
+```{r}
+summary(analysis_df$Quantity)
+sd(analysis_df$Quantity, na.rm = TRUE)
+skewness(analysis_df$Quantity, na.rm = TRUE)
+kurtosis(analysis_df$Quantity, na.rm = TRUE)
+```
+The distribution is highly concentrated at small values: Q1 = 2, Median = 6, and Q3 = 12 units. The mean (13.24) is noticeably larger than the median, indicating strong right-skewness. Dispersion is very high (SD = 75.98268), with a coefficient of variation of about 5,73 (SD/Mean), meaning variability far exceeds the average line size. The range is extremely wide (Min = 1; Max = 19152.00), revealing a long right tail driven by rare bulk purchases. Consistently, skewness is strongly positive and kurtosis is very large, confirming heavy tails with a few extreme observations.
+Most order lines contain small pack sizes (roughly 1–12 units), while a small number of orders comprise very large quantities, which pull the mean upward.
+
+```{r}
+breaks <- c(0, 0.5, 0.75, 0.9, 0.95, 0.99, 1)
+cuts   <- quantile(analysis_df$Quantity, probs = breaks, na.rm = TRUE)
+
+tab_q <- analysis_df %>%
+  mutate(bin = cut(Quantity, breaks = cuts, include.lowest = TRUE, right = TRUE)) %>%
+  count(bin) %>%
+  mutate(pct = n / sum(n))
+
+ggplot(tab_q, aes(x = bin, y = pct)) +
+  geom_col() +
+  scale_y_continuous(labels = scales::percent) +
+  coord_flip() +
+  labs(title = "Barplot for quantile classes",
+       x = "Class (quantiles)", y = "% observations")
+
+
+```
+
+
+Because the distribution of Quantity is highly right-skewed, a full-range histogram collapses the body of the data into the first bin and obscures the shape of typical order lines. For clarity, we therefore present a truncated histogram limited to the 99.9th percentile of Quantity. This choice is purely for visualization: it removes only the rare, extreme lines (≈0.1% of observations) that correspond to occasional bulk purchases, allowing the reader to see the modal structure (e.g., spikes at small pack sizes such as 1, 2, 6, 12 units), the location (median), and the dispersion (IQR) of the vast majority of transactions.
+
+We include a Tukey boxplot on a logarithmic y-axis as a compact, robust summary. The box captures the IQR (≈ 2–12 units) with a median around 6; whiskers extend to Q3 + 1.5×IQR (≈ 27), and points above are flagged as outliers. The log scale allows the entire range to be visible without truncation and makes the long right tail explicit: beyond the whisker, many observations span from a few dozen to many thousands of units, consistent with occasional bulk purchases rather than errors. Although the figure uses a log axis, all interpretations refer to the natural unit scale. The tight IQR together with numerous high outliers confirms a strongly right-skewed distribution; we keep these observations for description and will adopt log/robust scaling in later distance-based analyses (PCA, k-means) so that extremes do not dominate.
+
+```{r}
+qty_cap <- quantile(analysis_df$Quantity, 0.999, na.rm = TRUE)
+
+
+ggplot(filter(analysis_df, Quantity <= qty_cap), aes(Quantity)) +
+  geom_histogram(bins = 60) +
+  labs(title="Quantity (zoomed to p99.9)", x="Units", y="Count") +
+  theme_minimal()
+
+```
+```{r}
+med <- median(analysis_df$Quantity, na.rm = TRUE)
+
+ggplot(analysis_df, aes(y = Quantity)) +
+  geom_boxplot(outlier.alpha = 0.25, outlier.size = 0.7) +
+  scale_y_log10(labels = comma_format()) +
+  geom_hline(yintercept = med, linetype = "dashed") +
+  labs(
+    title = "Quantity — Boxplot (log scale)",
+    y = "Units (log10 scale)"
+  ) +
+  theme_minimal()
+```
+
+### 2.2 UnitPrice
+
+UnitPrice is a numeric, continuous monetary variableis. It is the per-unit selling price recorded on each invoice line, expressed in GBP. After cleaning (removing cancellations/returns and non-positive values), it represents the marginal price of a single item at the moment of the transaction. Unlike TotalAmount (which captures spending per line), UnitPrice isolates the price level independent of quantity; together with Quantity it determines line revenue (TotalAmount = Quantity × UnitPrice). Variation in UnitPrice reflects the product mix (different items have different prices) and, potentially, packaging and promotional effects across transactions.
+
+```{r}
+summary(analysis_df$UnitPrice)
+sd(analysis_df$UnitPrice, na.rm = TRUE)
+skewness(analysis_df$UnitPrice, na.rm = TRUE)
+kurtosis(analysis_df$UnitPrice, na.rm = TRUE)
+```
+The initial descriptive analysis indicated that the pronounced right skewness of UnitPrice was largely driven by service lines (shipping/charges/adjustments). Inspecting the upper tail (top 1%) revealed that almost all of those observations were services. To characterise product prices properly, in this univariate section we therefore excluded services using a simple rule: keep rows whose StockCode contains at least one digit (typical of SKUs, e.g., 85048, 79323P) and drop codes made only of letters (e.g., DOT, POST, M, AMAZONFEE). This filter is applied only to the UnitPrice univariate analysis; service lines are retained for revenue computations.
+After filtering, UnitPrice is concentrated at low values: Q1 = £1.25, Median = £1.95, Q3 = £3.75; the mean = £ 2.949  exceeds the median, confirming right-skewness. The minimum = £0.03 reflects very low-priced items/rounding, whereas the maximum = £649.50 shows that genuinely high-priced products exist but are rare. Dispersion is moderate (SD ≈ £4.41); skewness ≈ 31.90 and kurtosis ≈ 2,480 indicate heavy tails that are much less extreme than in the raw data including services
+
+
+```{r}
+df <- analysis_df 
+
+p99  <- quantile(df$UnitPrice, .99,  na.rm = TRUE)
+p999 <- quantile(df$UnitPrice, .999, na.rm = TRUE)
+
+df %>%
+  filter(UnitPrice >= p999) %>%
+  dplyr::select(InvoiceNo, StockCode, Description, Quantity, UnitPrice) %>%
+  arrange(desc(UnitPrice)) %>%
+  head(30)
+
+```
+```{r}
+is_product <- !is.na(df$StockCode) & str_detect(df$StockCode, "\\d")
+
+prod_df    <- df %>% filter(is_product) 
+
+summary(prod_df$UnitPrice)
+sd(prod_df$UnitPrice, na.rm = TRUE)
+skewness(prod_df$UnitPrice, na.rm = TRUE)
+kurtosis(prod_df$UnitPrice, na.rm = TRUE)
+```
+
+```{r}
+up    <- prod_df$UnitPrice
+p_cut <- 0.99                                 
+cap   <- quantile(up, p_cut, na.rm = TRUE)
+tailN <- sum(up > cap, na.rm = TRUE); tailP <- 100*tailN/length(up)
+
+
+ggplot(filter(prod_df, UnitPrice <= cap), aes(UnitPrice)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 60) +
+  geom_density(linewidth = 0.7) +
+  labs(title = sprintf("UnitPrice — products only (≤ p%.0f)", 100*p_cut),
+       x = "GBP", y = "Density",
+       caption = sprintf("Truncated at %.2f; omitted %d rows (%.2f%%).",
+                         cap, tailN, tailP)) +
+  theme_minimal()
+
+
+```
+
+```{r}
+ggplot(prod_df, aes(y = UnitPrice)) +
+  geom_boxplot(outlier.alpha = 0.25, outlier.size = 0.6) +
+  scale_y_log10() +
+  labs(title = "UnitPrice — products only (log-scale boxplot)", y = "GBP (log10)") +
+  theme_minimal()
+
+```
+the plot histogram + density, p99 truncate shows that product prices are concentrated at low values, with clear price points around £1.25–£1.95–£3.75. The mean (£2.95) lying above the median (£1.95) signals right-skewness.
+The boxplot on a log scale  confirms a compact IQR (£1.25–£3.75) and a long upper tail: a small fraction of items reaches £649.50.
+
+```{r}
+q1 <- quantile(up, .25, na.rm=TRUE); q3 <- quantile(up, .75, na.rm=TRUE)
+iqr <- q3 - q1; hi <- q3 + 1.5*iqr
+out_n <- sum(up > hi, na.rm=TRUE); out_pct <- 100*out_n/length(up)
+sprintf("Outliers above 1.5×IQR: %d (%.2f%%)", out_n, out_pct)
+```
+Using Tukey’s rule (outliers if > Q3 + 1.5×IQR), we flag 63,382 lines, i.e., 8.16%, as outliers. This reflects a long right tail: most prices fall within the IQR (≈ £1.25–£3.75), while a non-negligible fraction consists of genuinely high-priced items (up to ~£649.50), not data errors. Because the 1.5×IQR rule is stringent under right-skewness, it tends to mark valid observations as outliers. We therefore do not remove them; the metric is used to quantify tail weight. For visualization we truncate histograms at p99, and for multivariate steps we will rely on log/robust scaling so that extreme values do not dominate.
+
+
+
+```{r}
+sum(!is.finite(up))        
+any(up <= 0, na.rm = TRUE)  
+up <- up[is.finite(up) & up > 0]
+
+fit_ln <- fitdist(up, "lnorm")     
+fit_ga <- fitdist(up, "gamma")     
+fit_we <- fitdist(up, "weibull")   
+
+dfp <- filter(prod_df, UnitPrice <= cap)
+
+ggplot(dfp, aes(UnitPrice)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 60, fill = "grey85", color = "grey60") +
+  geom_density(linewidth = 0.7) +
+  stat_function(aes(color = "Lognormal"),
+                fun = dlnorm,
+                args = list(meanlog = fit_ln$estimate["meanlog"],
+                            sdlog   = fit_ln$estimate["sdlog"]),
+                linewidth = 0.9) +
+  stat_function(aes(color = "Gamma"),
+                fun = dgamma,
+                args = list(shape = fit_ga$estimate["shape"],
+                            rate  = fit_ga$estimate["rate"]),
+                linewidth = 0.9, linetype = "dashed") +
+  stat_function(aes(color = "Weibull"),
+                fun = dweibull,
+                args = list(shape = fit_we$estimate["shape"],
+                            scale = fit_we$estimate["scale"]),
+                linewidth = 0.9, linetype = "dotdash") +
+  scale_color_manual(values = c(Lognormal = "#d62728", Gamma = "#1f77b4", Weibull = "#2ca02c"),
+                     name = "Fitted distributions") +
+  labs(title = sprintf("UnitPrice — products only (≤ p%.0f)", 100 * p_cut),
+       x = "GBP", y = "Density",
+       caption = sprintf("Truncated at %.2f; omitted %d rows (%.2f%%).", cap, tailN, tailP)) +
+  theme_minimal()
+```
+
+```{r}
+
+fits <- list(Lognormal = fit_ln, Gamma = fit_ga, Weibull = fit_we)
+
+gs <- gofstat(fits)                 
+
+AIC_tab <- data.frame(AIC = round(gs$aic, 0));  AIC_tab
+BIC_tab <- data.frame(BIC = round(gs$bic, 0));  BIC_tab
+
+best_AIC <- names(which.min(gs$aic))
+best_BIC <- names(which.min(gs$bic))
+
+cat("Best by AIC:", best_AIC, "\n")
+cat("Best by BIC:", best_BIC, "\n")
+
+```
+We fitted positive–support families (Lognormal, Gamma, Weibull) and compared them using BIC and AIC. BIC: Lognormal = 3,083,878; Gamma = 3,196,084; Weibull = 3,226,332 (lower is better). AIC leads to the same ranking, also selecting Lognormal as the best model (see AIC table). In the histogram (truncated at p99 = £12.75, omitting 0.91% of rows for readability only), the lognormal curve matches the main mass of prices (≈ £1–£4) and provides a coherent right-tail decay, whereas Gamma and Weibull tend to drop too fast in the mid–high range. Given the positive domain and right skewness, a log-scale model is also economically plausible. Conclusion: we adopt the Lognormal as the working distribution for prices and will use log/robust scaling in multivariate steps to control tail influence.
+
+### 2.3 Country
+
+The Country variable is categorical (nominal) and identifies the country associated with the transaction recorded in the dataset. Each observation is therefore labeled with the customer's billing/shipping country.
+```{r}
+summary(df$Country)
+```
+```{r}
+country_freq <- df %>%
+  count(Country, name = "n") %>%              
+  arrange(desc(n)) %>%
+  mutate(pct = 100 * n / sum(n))       
+country_freq
+
+```
+
+```{r}
+top_n <- 15L
+plot_df <- country_freq %>% slice_head(n = top_n)
+
+ggplot(plot_df, aes(x = reorder(Country, pct), y = pct)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = label_percent(accuracy = 1, scale = 1)) +
+  labs(
+    title = sprintf("Top-%d Countries (by share of lines)", nrow(plot_df)),
+    x = "Country",
+    y = "% of lines"
+  )
+```
+The country variable analysis reveals a very strong geographic concentration:
+The United Kingdom alone accounts for over 90% of sales lines.
+All other countries have very low citations, each in the order of a few percentage points or less. Among the main countries are Germany, Ireland (EIRE), France, and the Netherlands, but none account for more than 2–3% of observations.
+The other countries (Spain, Belgium, Switzerland, Portugal, etc.) have a marginal weight, less than 1% each.
+This implies that the dataset is effectively UK-centric, and subsequent analyses on quantitative variables (e.g., prices, quantities, revenues) will inevitably be dominated by the UK market.
+
+### 2.4 TotalAmount	
+
+The TotalAmount variable was constructed as the product of the item's unit price (UnitPrice) and the quantity purchased (Quantity). It represents the total monetary amount associated with each transaction line in the dataset and is therefore a direct measure of the economic value generated at the micro level (invoice line).
+
+From a statistical perspective, it is a continuous quantitative variable, expressed in pounds sterling (£). Descriptive analysis shows that values range from £0.06 to a maximum of approximately £38,970. The distribution is strongly concentrated at low prices: the first quartile is £4.95, the median is £12.46, and the third quartile is £19.80. The mean, at £21.59, is higher than the median, confirming the presence of a marked positive skewness.
+
+The overall variability is quite high (standard deviation ≈ £82.09), while the shape indicators more precisely quantify the distribution's distortion: skewness ≈ 162.34 highlights an extremely long right tail, and kurtosis ≈ 67,833.04 indicates the presence of very heavy tails and large extreme values.
+
+In summary, the TotalAmount variable is characterized by a majority of small-value transactions and a very small share of rows with very large amounts, which nevertheless have a decisive impact on the mean and overall shape of the distribution.
+```{r}
+summary(prod_df$TotalAmount)
+sd(prod_df$TotalAmount, na.rm = TRUE)
+skewness(prod_df$TotalAmount, na.rm = TRUE)
+kurtosis(prod_df$TotalAmount, na.rm = TRUE)
+```
+```{r}
+amt_vals   <- prod_df$TotalAmount   
+p_cut_amt  <- 0.99                 
+
+cap_amt    <- quantile(amt_vals, p_cut_amt, na.rm = TRUE)   
+tailN_amt  <- sum(amt_vals > cap_amt, na.rm = TRUE)         
+tailP_amt  <- 100 * tailN_amt / length(amt_vals)           
+
+ggplot(dplyr::filter(prod_df, TotalAmount <= cap_amt), aes(TotalAmount)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 60, fill = "grey70", color = "black") +
+  geom_density(linewidth = 0.7, color = "blue") +
+  labs(
+    title   = sprintf("TotalAmount — products only (≤ p%.0f)", 100 * p_cut_amt),
+    x       = "TotalAmount (£)", 
+    y       = "Density",
+    caption = sprintf("Truncated at %.2f; omitted %d rows (%.2f%%).",
+                      cap_amt, tailN_amt, tailP_amt)
+  ) +
+  theme_minimal()
+
+```
+```{r}
+
+ggplot(prod_df, aes(y = TotalAmount)) +
+  geom_boxplot(outlier.alpha = 0.25, outlier.size = 0.6) +
+  scale_y_log10() +
+  labs(
+    title = "TotalAmount — products only (log-scale boxplot)",
+    y = "TotalAmount (£, log10)"
+  ) +
+  theme_minimal()
+
+```
+```{r}
+q1_amt <- quantile(prod_df$TotalAmount, 0.25, na.rm = TRUE)
+q3_amt <- quantile(prod_df$TotalAmount, 0.75, na.rm = TRUE)
+iqr_amt <- q3_amt - q1_amt
+
+hi_amt <- q3_amt + 1.5 * iqr_amt
+
+
+out_n_amt  <- sum(prod_df$TotalAmount > hi_amt, na.rm = TRUE)
+out_pct_amt <- 100 * out_n_amt / nrow(prod_df)
+
+sprintf("Outliers above 1.5xIQR (TotalAmount): %d (%.2f%%)", out_n_amt, out_pct_amt)
+
+```
+```{r}
+dfp_amt <- dplyr::filter(prod_df, is.finite(TotalAmount), TotalAmount > 0, TotalAmount <= cap_amt)
+fit_ln_amt <- fitdist(amt_vals, "lnorm")
+fit_ga_amt <- fitdist(amt_vals, "gamma")
+fit_we_amt <- fitdist(amt_vals, "weibull")
+
+ggplot(dfp_amt, aes(TotalAmount)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 60, fill = "grey85", color = "grey60") +
+  geom_density(linewidth = 0.7) +
+  stat_function(aes(color = "Lognormal"),
+                fun = dlnorm,
+                args = list(meanlog = fit_ln_amt$estimate["meanlog"],
+                            sdlog   = fit_ln_amt$estimate["sdlog"]),
+                linewidth = 0.9) +
+  stat_function(aes(color = "Gamma"),
+                fun = dgamma,
+                args = list(shape = fit_ga_amt$estimate["shape"],
+                            rate  = fit_ga_amt$estimate["rate"]),
+                linewidth = 0.9, linetype = "dashed") +
+  stat_function(aes(color = "Weibull"),
+                fun = dweibull,
+                args = list(shape = fit_we_amt$estimate["shape"],
+                            scale = fit_we_amt$estimate["scale"]),
+                linewidth = 0.9, linetype = "dotdash") +
+  scale_color_manual(values = c(Lognormal = "#d62728", Gamma = "#1f77b4", Weibull = "#2ca02c"),
+                     name = "Fitted distributions") +
+  labs(title   = sprintf("TotalAmount — products only (≤ p%.0f)", 100 * p_cut_amt),
+       x = "TotalAmount (£)", y = "Density",
+       caption = sprintf("Truncated at %.2f; omitted %d rows (%.2f%%).",
+                         cap_amt, tailN_amt, tailP_amt)) +
+  theme_minimal()
+```
+
+```{r}
+fits_amt <- list(
+  Lognormal = fit_ln_amt,
+  Gamma     = fit_ga_amt,
+  Weibull   = fit_we_amt
+)
+
+
+gs_amt <- gofstat(fits_amt)
+
+AIC_tab_amt <- data.frame(AIC = round(gs_amt$aic, 0))
+BIC_tab_amt <- data.frame(BIC = round(gs_amt$bic, 0))
+
+AIC_tab_amt
+BIC_tab_amt
+
+best_AIC_amt <- names(which.min(gs_amt$aic))
+best_BIC_amt <- names(which.min(gs_amt$bic))
+
+cat("Best by AIC (TotalAmount):", best_AIC_amt, "\n")
+cat("Best by BIC (TotalAmount):", best_BIC_amt, "\n")
+
+```
+Total Amount Distribution (Histogram ≤ p99)
+
+The histogram plot, truncated at the 99th percentile (≈ £199.20; 1.00% of rows omitted), shows a markedly right-skewed distribution. The bulk is concentrated among very low amounts (a few pounds), with progressive sparseness as the amount increases. Small local peaks are observed at the low end, likely related to "canonical" prices and quantities (multiples, bundles, or trade thresholds). Truncation is used only to improve the readability of the plot; observations beyond p99 are not removed from the analysis but are recognized as part of the long tail.
+
+Boxplot on a log scale
+
+The log10 scale boxplot confirms the presence of very long tails: the box (IQR) appears compact compared to the total range, while numerous points appear as outliers both in the upper tail (large orders) and—more rarely—in the lower part. The log scale allows us to simultaneously visualize the concentration in the lower range and the very large amounts without losing information.
+
+Comparison of parametric models (Lognormal, Gamma, Weibull)
+
+Overlaying the estimated distributions on the data (on the positive sample and with the plot truncated at p99 for visibility), we note that all three families capture the decreasing tail, with more marked differences near the origin. The formal comparison using AIC/BIC indicates the Lognormal as the best:
+
+AIC: Lognormal ≈ 6,023,572 < Weibull ≈ 6,205,806 < Gamma ≈ 6,284,301
+
+BIC: Lognormal ≈ 6,023,596 < Weibull ≈ 6,205,829 < Gamma ≈ 6,284,324
+
+The consistent results (AIC and BIC) suggest that the lognormal provides the best compromise between accuracy and parsimony, in line with the economic interpretation: TotalAmount is the product of price and quantity, positive quantities that tend to generate multiplicative and therefore log-normal distributions.
+
+### 2.5 z_UnitPrice_in_SKU
+
+This is a continuous numeric variable (z-score, unitless) that measures how much the line price deviates from the “typical” price of the same SKU. The distribution is centered around zero (mean ≈ −0.01; median ≈ 0.07), but shows a marked negative skewness (skewness ≈ −1.41): lower values are more frequent and extend further, indicating that deep discounts are more common than similarly intense price increases. The standard deviation is moderate (≈ 0.73) and the tails are very heavy (kurtosis ≈ 16.37), consistent with the fact that we “clipped” at −4.4. In summary: the indicator is informative because it captures intra-SKU price anomalies well, with a prevalence of significant decreases.
+```{r}
+summary(analysis_df$z_UnitPrice_in_SKU)
+sd(analysis_df$z_UnitPrice_in_SKU, na.rm = TRUE)
+skewness(analysis_df$z_UnitPrice_in_SKU, na.rm = TRUE)
+kurtosis(analysis_df$z_UnitPrice_in_SKU, na.rm = TRUE)
+```
+```{r}
+z      <- analysis_df$z_UnitPrice_in_SKU
+cap_z  <- 4                                
+keep   <- is.finite(z) & abs(z) <= cap_z
+tailN  <- sum(is.finite(z) & !keep)
+tailP  <- 100 * tailN / sum(is.finite(z))
+
+ggplot(dplyr::filter(analysis_df, is.finite(z_UnitPrice_in_SKU), abs(z_UnitPrice_in_SKU) <= cap_z),
+       aes(x = z_UnitPrice_in_SKU)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 60) +
+  geom_density(linewidth = 0.7) +
+  labs(
+    title   = sprintf("z_UnitPrice_in_SKU — istogramma (|z| ≤ %g)", cap_z),
+    x       = "z_UnitPrice_in_SKU",
+    y       = "Density",
+    caption = sprintf("Omesse %d righe (%.2f%%) con |z| > %g.", tailN, tailP, cap_z)
+  ) +
+  theme_minimal()
+```
+You can see a very high peak around 0, and the code is wide on both sides. This "point + tail" shape means that:
+the majority of SKU prices are very close to the "typical" price (z ≈ 0);
+but there are many non-negligible deviations, likely due to discounts, rounding, bundles/mini-variants, listing errors, or price-adjusted returns.
+```{r}
+med_z <- median(z, na.rm = TRUE)
+
+ggplot(dplyr::filter(analysis_df, is.finite(z_UnitPrice_in_SKU)),
+       aes(y = z_UnitPrice_in_SKU)) +
+  geom_boxplot(outlier.alpha = 0.25, outlier.size = 0.7) +
+  geom_hline(yintercept = med_z, linetype = "dashed") +
+  labs(
+    title = "z_UnitPrice_in_SKU — Boxplot",
+    y     = "z-score nel proprio SKU"
+  ) +
+  theme_minimal()
+```
+The central box is very thin, while the whiskers "explode" and many extreme points appear: this is consistent with the hyper-concentrated distribution in the center and heavy tails. The hatching on the median is almost 0 (as expected for a z-score).
+```{r}
+z  <- analysis_df$z_UnitPrice_in_SKU
+q1 <- quantile(z, .25, na.rm = TRUE)
+q3 <- quantile(z, .75, na.rm = TRUE)
+iqr <- q3 - q1
+lo  <- q1 - 1.5 * iqr
+hi  <- q3 + 1.5 * iqr
+
+out_hi  <- sum(z > hi, na.rm = TRUE)
+out_lo  <- sum(z < lo, na.rm = TRUE)
+out_tot <- out_hi + out_lo
+out_pct <- 100 * out_tot / length(z)
+
+sprintf("Outliers 1.5×IQR — low: %d, high: %d, total: %d (%.2f%%)", out_lo, out_hi, out_tot, out_pct)
+
+```
+With the 1.5×IQR rule I am classifying ~15% of cases as outliers: this is a lot, but here it is “normal” because the IQR is tiny (very thin box) and therefore the IQR criterion becomes very strict.
+```{r}
+cap_z  <- 4
+dfz    <- dplyr::filter(analysis_df,
+                        is.finite(z_UnitPrice_in_SKU),
+                        abs(z_UnitPrice_in_SKU) <= cap_z)
+z_vals <- dfz$z_UnitPrice_in_SKU
+
+tailN_z <- sum(is.finite(analysis_df$z_UnitPrice_in_SKU) &
+               abs(analysis_df$z_UnitPrice_in_SKU) > cap_z)
+tailP_z <- 100 * tailN_z / sum(is.finite(analysis_df$z_UnitPrice_in_SKU))
+
+fit_no_z <- fitdist(z_vals, "norm")
+
+ggplot(dfz, aes(z_UnitPrice_in_SKU)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 60,
+                 fill = "grey85", color = "grey60") +
+  geom_density(linewidth = 0.7) +
+  stat_function(aes(color = "Normal"),
+                fun  = dnorm,
+                args = list(mean = fit_no_z$estimate["mean"],
+                            sd   = fit_no_z$estimate["sd"]),
+                linewidth = 0.9) +
+  scale_color_manual(values = c(Normal = "#1f77b4"),
+                     name = "Fitted distributions") +
+  labs(title   = sprintf("z_UnitPrice_in_SKU — |z| ≤ %g", cap_z),
+       x = "z_UnitPrice_in_SKU", y = "Density",
+       caption = sprintf("Truncated at |z|≤%.1f; omitted %d rows (%.2f%%).",
+                         cap_z, tailN_z, tailP_z)) +
+  theme_minimal()
+
+
+```
+Since z_UnitPrice_in_SKU is a z-score with real support, we initially checked the Normality assumption.
+The normal curve follows neither the central peak nor the tails: it underestimates the peak (it's too flat) and underestimates/ignores the tails (it falls off too quickly). A good baseline, but a poor representation of the observed shape.
+```{r}
+
+
+mix2 <- normalmixEM(z_vals, k = 2, maxit = 1000, epsilon = 1e-8, verb = FALSE)
+
+dmix2 <- function(x, pi1, m1, s1, m2, s2) {
+  pi1 * dnorm(x, m1, s1) + (1 - pi1) * dnorm(x, m2, s2)
+}
+
+ggplot(dfz, aes(z_UnitPrice_in_SKU)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 60, fill="grey85", color="grey60") +
+  geom_density(linewidth = 0.7) +
+  stat_function(aes(color = "Mix 2 Normali"),
+                fun = dmix2,
+                args = list(pi1 = mix2$lambda[1],
+                            m1  = mix2$mu[1], s1 = mix2$sigma[1],
+                            m2  = mix2$mu[2], s2 = mix2$sigma[2]),
+                linewidth = 0.9) +
+  labs(title = sprintf("z_UnitPrice_in_SKU — |z| ≤ %g (Mixture 2 Normali)", cap_z),
+       x="z_UnitPrice_in_SKU", y="Density") +
+  theme_minimal()
+
+
+```
+Since the single Normal is not adequate we estimated a mixture of two Normals. 
+The mixture curve (2 Gaussians) fits much better: it manages to model a very narrow central component (around 0) and a wider component that takes in the tails. Visually, it is convincing: it follows the profile of the peak and remains higher in the tails than the simple normal.
+```{r}
+set.seed(123)
+mix2 <- normalmixEM(z_vals, k = 2, maxit = 1000, epsilon = 1e-8, verb = FALSE)
+
+n      <- length(z_vals)
+AIC_no <- AIC(fit_no_z)
+BIC_no <- BIC(fit_no_z)
+
+ll_mix  <- as.numeric(mix2$loglik)
+k_mix   <- 5
+AIC_mix <- 2*k_mix - 2*ll_mix
+BIC_mix <- log(n)*k_mix - 2*ll_mix
+
+comp <- data.frame(
+  model = c("Normal (1 comp)", "Mixture Normal (2 comp)"),
+  AIC   = c(AIC_no, AIC_mix),
+  BIC   = c(BIC_no, BIC_mix)
+)
+comp[order(comp$AIC), ]
+
+```
+The enormous difference (≈ 1M points) is overwhelming: even with the complexity penalty, AIC and BIC clearly prefer the mixture. So the choice is statistically sound, not just visual.
+
+
+### 2.6 season_sin
+Season_sin is a continuous cyclical variable (values in −1.1) obtained from the sine of the month; it represents the position on the seasonal circle and should be read together with the cosine. The summaries indicate a fairly balanced coverage of the months, with a slight prevalence of the negative half-wave (mean ≈ −0.13; median = −0.5), typical of observations concentrated between July and December. The dispersion is consistent with good seasonal variety (sd ≈ 0.69) and the shape is rather flat compared to a normal one (kurtosis ≈ 1.68), indicating a distribution that is not sharp and without excessive concentrations.
+```{r}
+summary(analysis_df$season_sin)
+sd(analysis_df$season_sin, na.rm = TRUE)
+skewness(analysis_df$season_sin, na.rm = TRUE)
+kurtosis(analysis_df$season_sin, na.rm = TRUE)
+```
+### 2.7 season_cos
+Season_cos is also a continuous cyclic number in −1.1 and completes the seasonal coding. Here, the mean is slightly positive (≈ 0.11) and the median is 0, suggesting a slight concentration in the positive half-wave, i.e., the months of October–March. The variability is similar to the sine (sd ≈ 0.71) and the shape remains platokurtic (kurtosis ≈ 1.57), so the mass is relatively well distributed throughout the year. Together with the sine, this variable allows us to represent the seasonal phase unambiguously (think of the coordinates on a circle).
+```{r}
+summary(analysis_df$season_cos)
+sd(analysis_df$season_cos, na.rm = TRUE)
+skewness(analysis_df$season_cos, na.rm = TRUE)
+kurtosis(analysis_df$season_cos, na.rm = TRUE)
+```
+
+```{r}
+
+circ <- data.frame(theta = seq(0, 2*pi, length.out = 361))
+circ$cx <- cos(circ$theta); circ$cy <- sin(circ$theta)
+
+ggplot(analysis_df, aes(x = season_cos, y = season_sin)) +
+  geom_point(alpha = 0.15, size = 0.6) +
+  geom_path(data = circ, aes(cx, cy), inherit.aes = FALSE) +
+  coord_equal() +
+  labs(x = "season_cos", y = "season_sin",
+       title = "Seasonality check: points on the unit circle")
+
+```
+
+The points are arranged on the unit circle (cos²+sin²≈1), so the seasonal coding season_cos/season_sin is consistent and free of obvious anomalies.
+
+### 2.8 InvoiceDate
+```{r}
+
+analysis_df %>%
+  summarise(
+    min_date = min(InvoiceDate, na.rm=TRUE),
+    max_date = max(InvoiceDate, na.rm=TRUE),
+    n_na     = sum(is.na(InvoiceDate))
+  )
+
+
+by_month <- analysis_df %>%
+  mutate(month = factor(month(InvoiceDate, label=TRUE, abbr=TRUE), ordered=TRUE)) %>%
+  count(month) %>%
+  mutate(pct = n/sum(n))
+by_month
+
+
+by_wday <- analysis_df %>%
+  mutate(wday = wday(InvoiceDate, label=TRUE, abbr=TRUE, week_start=1)) %>%
+  count(wday) %>%
+  mutate(pct = n/sum(n))
+by_wday
+
+daily <- analysis_df %>%
+  mutate(day = as.Date(InvoiceDate)) %>%
+  count(day)
+ggplot(daily, aes(day, n)) + geom_line() +
+  labs(x="Date", y="Rows per day", title="Daily volume over time") +
+  scale_y_continuous(labels = comma)
+```
+Overall, growth is visible across the board, with a non-linear pattern: 2010 started slowly, then volumes gradually increased until they surged between late 2010 and late 2011. At the beginning of 2011, there was a sudden drop followed by a stable recovery. The trend is very jagged day by day: a classic sign of weekly effects (weekends/holidays) and short-term promotions. The very last part drops suddenly: rather than a drop in demand, it appears to be a cut in the dataset (incomplete final days). In short: the market/operation is expanding, but with strong micro-fluctuations.
+
+
+```{r}
+month_freq <- analysis_df %>%
+  mutate(month = factor(month(InvoiceDate, label = TRUE, abbr = TRUE), ordered = TRUE)) %>%
+  count(month)
+
+ggplot(month_freq, aes(month, n)) +
+  geom_col() +
+  labs(x = "Month", y = "Rows", title = "Distribution by month")
+
+```
+Seasonality is clear: January–February are lean months, March–August holds an intermediate level, then from September onwards an acceleration begins, culminating in November, with December still high but below its peak. This is precisely the pattern of many retailers: back-to-school season warming up, Q4 driven by promotions and pre-holiday shopping (November typically takes the cake due to Black Friday/Cyber Friday).
+
+### 2.9 qty_share_inv
+qty_share_inv is a continuous variable on a ratio scale, but constrained: its support is the interval [0, 1]. For each invoice (InvoiceNo) it measures the share of pieces of the single line out of the total pieces of the same invoice. By construction, the shares of the lines of the same invoice sum to 1; therefore, a value close to 1 indicates a line that dominates the cart, while values close to 0 denote marginal items.
+
+```{r}
+qs <- analysis_df$qty_share_inv
+summary(qs); sd(qs, na.rm=TRUE); skewness(qs, na.rm=TRUE); kurtosis(qs, na.rm=TRUE)
+
+q1 <- quantile(qs,.25,na.rm=TRUE); q3 <- quantile(qs,.75,na.rm=TRUE); iqr <- q3-q1
+lo <- q1-1.5*iqr; hi <- q3+1.5*iqr
+sprintf("Outliers 1.5×IQR — low: %d, high: %d, total: %d (%.2f%%)",
+        sum(qs<lo,na.rm=TRUE), sum(qs>hi,na.rm=TRUE),
+        sum(qs<lo|qs>hi,na.rm=TRUE), 100*sum(qs<lo|qs>hi,na.rm=TRUE)/sum(is.finite(qs)))
+
+```
+The data are a very concentrated share in [0,1] close to zero: median ≈ 0.022 and mean ≈ 0.047. The high skewness (≈ 6.5) and the very high kurtosis (≈ 58) indicate a strong right-handed asymmetry with heavy tails: few observations reach very high values (up to 1). With the 1.5×IQR rule, there are about 9% of higher “outliers”: these are not necessarily errors, but records with a significant share compared to the mass of very small cases.
+
+```{r}
+
+df_qs <- filter(analysis_df, is.finite(qty_share_inv))
+x <- df_qs$qty_share_inv
+
+is_prop <- (min(x)>=0) & (max(x)<=1)
+cap_hi  <- if (is_prop) Inf else as.numeric(quantile(x,.99,na.rm=TRUE))
+
+p1 <- ggplot(filter(df_qs, qty_share_inv<=cap_hi), aes(qty_share_inv))+
+  geom_histogram(aes(y=after_stat(density)), bins=60, fill="grey85", color="grey60")+
+  geom_density(linewidth=.7)+
+  labs(title=if(is_prop)"qty_share_inv" else "qty_share_inv (≤ p99)", x="qty_share_inv", y="Density")+
+  theme_minimal()
+p2 <- ggplot(df_qs, aes(y=qty_share_inv, x=""))+geom_boxplot(outlier.alpha=.25)+coord_flip()+
+  labs(title="qty_share_inv — Boxplot", x=NULL, y="qty_share_inv")+theme_minimal()
+p1; p2
+
+```
+The box is squashed close to 0 and the whisker/outlier extends to 1: this is the visual effect of extreme asymmetry. The density is very high between 0 and ~0.05 and then slowly decreases to a long tail towards 1. This confirms the reading of the numbers: the majority of orders contribute with minimal shares, while a minority brings very large shares (up to 100%).
+
+
+
+# 3. MULTIVARIATE ANALYSIS
+
+This chapter focuses on two key multivariate techniques: Principal Component Analysis (PCA) and Cluster Analysis. These methods help to summarize the dataset and detect hidden patterns that are
+not visible through simple univariate analysis. PCA is used to reduce the number of variables by
+creating new ones, called principal components, which capture most of the variation in the data. It
+simplifies the dataset, making it easier to visualize and interpret, while keeping as much information
+as possible. We can use PCA to reduce the number of variables and avoid multicollinearity, or when
+we have too many predictors relative to the number of observations. Cluster Analysis aims to group
+similar observations into clusters. These groups are formed in a way that observations in the same
+cluster are more similar to each other than to those in other clusters.
+
+## 3.1 Principal Component Analysis
+
+Before proceeding with the PCA, it is necessary to evaluate whether there is correlation between the
+numerical variables.
+
+```{r}
+
+analysis_df <- analysis_df %>%
+  mutate(
+    log_Quantity  = log1p(Quantity),
+    log_UnitPrice = log1p(UnitPrice)
+  )
+
+vars <- c("log_Quantity","log_UnitPrice",'z_UnitPrice_in_SKU', 'season_sin','season_cos','qty_share_inv' )
+X <- analysis_df %>% 
+  dplyr::select(all_of(vars)) %>% tidyr::drop_na()
+
+cor_pear  <- cor(X, method = "pearson" )
+cor_spear <- cor(X, method = "spearman")
+corrplot(cor_pear,  method="color", addCoef.col="black", number.cex=.7, tl.col="black", title =' Pearson correlation',,
+         mar=c(0,0,2,0))
+corrplot(cor_spear, method="color", addCoef.col="black", number.cex=.7, tl.col="black", title = ' Spearman correlation', ,
+         mar=c(0,0,2,0))
+
+
+```
+Pearson (linear dependence)
+The Pearson coefficient shows a moderate negative correlation between log_Quantity and log_UnitPrice (≈ −0.42), consistent with the classic price-volume trade-off: as price increases, smaller quantities are observed. The relationship between log_Quantity and the within-SKU price anomaly (z_UnitPrice_in_SKU, ≈ −0.38) is similar, albeit slightly weaker, suggesting larger volumes when the price is below the "typical" level of the product (z < 0), as occurs during promotions or discounts. The new variable qty_share_inv shows a positive association with log_Quantity (≈ +0.43) and a negative association with price measures (≈ −0.11 with log_UnitPrice, ≈ −0.20 with z_UnitPrice_in_SKU): as the number of units increases, the line's share of units in the invoice also increases, while higher prices tend to reduce it. The correlations of the seasonal components (season_sin, season_cos) with price and quantity are close to zero; the slight anticorrelation between sin and cos is physiological, reflecting imperfect uniformity of the months.
+
+Spearman (monotonic dependence, robust to outliers)
+The Spearman matrix confirms the signs and patterns observed with Pearson, but highlights more clearly monotonic relationships that are not strictly linear. In particular, the association between log_Quantity and qty_share_inv increases significantly (≈ +0.69), indicating that the row share increases markedly with quantity even in the presence of heavy tails and extreme values. The price–volume trade-off remains stable (≈ −0.43 between log_Quantity and log_UnitPrice), while the association with z_UnitPrice_in_SKU weakens (≈ −0.23), plausibly because the standardized "per SKU" deviations capture more local and noisy dynamics. In Spearman too, the seasonal variables are almost independent from the rest.
+
+
+```{r}
+psych::KMO(cor_spear)                       
+psych::cortest.bartlett(cor_pear, n = nrow(X))  
+
+```
+To assess whether there is sufficient shared variance to justify a factorial synthesis, I calculated the Kaiser–Meyer–Olkin (KMO) index on the robust correlation matrix (Spearman) of the selected variables: log_Quantity, log_UnitPrice, z_UnitPrice_in_SKU, season_sin, season_cos, qty_share_inv. The overall KMO = 0.61 indicates an "acceptable" adequacy (mediocre/acceptable range according to the Kaiser classification): a common, though not dominant, structure is present, making PCA appropriate as a synthesis tool rather than a strong reduction to very few dimensions.
+
+The Bartlett test (χ² = 459, 160.5; df = 15; p < 0.001) rejects the hypothesis of sphericity: the correlation matrix is not an identity and contains significant relationships between the variables; This strengthens the statistical justification for PCA.
+
+At the variable level, the MSAs (Measure of Sampling Adequacy) show:
+
+z_UnitPrice_in_SKU = 0.78 and log_UnitPrice = 0.75 → more well integrated into the common structure (price and "price anomaly" within SKUs).
+
+qty_share_inv = 0.58 and log_Quantity = 0.57 → intermediate adequacy, indicating that the volume/cart channel shares some of the variance with the price channel.
+
+season_cos = 0.56 → borderline but acceptable.
+
+season_sin = 0.41 → weak: the seasonal "sine" component shares little variance.
+
+The use of Spearman (rank correlations) is intentional: in the presence of heavy tails/outliers, Spearman reduces bias compared to Pearson and provides a more robust measure of monotonic dependence. Switching to Spearman was indeed sufficient to raise the overall KMO above the 0.60 threshold.
+
+With KMO ≈ 0.61 and Bartlett's correlation significant, we proceed with standardized PCA. 
+
+```{r}
+pca <- prcomp(X, center = TRUE, scale. = TRUE)
+pca
+
+```
+```{r}
+pca$sdev
+```
+```{r}
+pca$rotation
+
+```
+
+```{r}
+pca$center
+
+```
+```{r}
+pca$scale
+
+```
+
+Since the variables had different scales and units of measurement, they were centered and standardized so that the PCA would work on the correlation matrix and not be influenced by the original quantities. This way, all variables had the same initial weight in the analysis. The results show that the first component alone explains approximately one-third of the overall variability in the dataset, and the first four components account for approximately 80%. This means that even with a small number of components, it is possible to effectively summarize the information contained in the original variables, without a significant loss of detail. From an interpretative standpoint, the first principal component clearly contrasts the price variables with the quantity and share variables. In this component, the coefficients of log_UnitPrice and z_UnitPrice_in_SKU are positive, while log_Quantity and qty_share_inv have negative loadings. This means that subjects or observations with high values of this component tend to have high unit prices and higher-than-average SKU-related prices, but with smaller quantities purchased and a lower impact of each individual line item on the overall invoice. Conversely, low values of the component indicate large purchases with a significant weight on the invoice, but associated with lower unit prices. This is, therefore, a dimension that clearly expresses the economic trade-off between price and quantity, and it constitutes the main axis along which the data are organized.
+
+The second principal component is almost entirely dominated by the two seasonal terms: season_sin and season_cos appear with high and opposite loadings, while the other variables have negligible weights. This indicates that this component captures the temporal cyclicality of sales, distinguishing the months and positioning the observations along the phase of the annual cycle. In practical terms, it represents pure seasonality, independent of price or quantity levels. This makes the second component particularly valuable for identifying product segments or purchasing behaviors that are strongly affected by seasonal peaks and valleys.
+
+The third principal component introduces a more refined interpretation. Here, log_UnitPrice assumes a significant negative loading, contrasting with the positive loading of z_UnitPrice_in_SKU. It's as if the component highlights cases where the absolute price and the SKU-related price move in opposite directions: for example, when the unit price of a line item is low compared to the average, but still high compared to the typical price of the specific product. Added to this is the significant contribution of season_cos and qty_share_inv, both with negative loadings. The third component, therefore, can be interpreted as a dimension of price and product mix misalignment, intertwined with seasonal factors and the line item's impact on the invoice.
+
+The fourth main component retains a strong seasonal connotation, driven by the positive loading of season_sin, but is compounded by the negative influence of the line item share (qty_share_inv). This component therefore appears to further refine the seasonality-related information, integrating it with the measure of the line item's relative weight: not only "when" purchases occur, but also "how much" they impact the total at those times of the year.
+
+
+```{r}
+fviz_pca_var(
+  pca, col.var = "contrib",
+  gradient.cols = c("#56B1F7","#132B43"),  
+  repel = TRUE, title = "PCA - Loading plot (variabili)"
+)
+
+```
+First axis (PC1, 31.2%) – economic dimension: price vs. quantity/share.
+The arrows of log_UnitPrice and z_UnitPrice_in_SKU point to the right (positive values of PC1), while log_Quantity and qty_share_inv point to the left. This contrast indicates that, along the first component, observations with high unit prices (both in absolute value and relative to the typical SKU price) tend to have lower quantity and line weight; conversely, when volume and cart share prevail, the component takes on negative values and is associated with lower prices. It is therefore a clearly microeconomic axis: a balance between price positioning and purchasing intensity.
+
+Second axis (PC2, 18.8%) – seasonal dimension.
+season_cos emerges with a long, upward-pointing arrow, while season_sin is symmetrically downward-pointing: the two cyclical terms, orthogonal to each other, clearly depict the phase of the annual cycle. The fact that these arrows are nearly vertical (almost no components along PC1) confirms that seasonality is a variation independent of the economic dimension: it acts "laterally," shifting observations up or down without confusing them with the price-quantity trajectory.
+
+Relationships between variables (angles and lengths).
+The length of the arrows reflects how well each variable is represented in the PC1–PC2 plane: season_cos and season_sin are almost on the circumference (strong representation), z_UnitPrice_in_SKU and log_UnitPrice are well projected along PC1, while log_Quantity and especially qty_share_inv are shorter: in the 2D plane, they explain less (part of their information resides in the subsequent components). The angles reveal the correlations: log_UnitPrice and z_UnitPrice_in_SKU have a small angle (positive correlation), while compared to log_Quantity and qty_share_inv the angle is close to 180° (negative correlation on the first component). The two seasonal terms are opposite to each other (as expected for sine and cosine) and almost perpendicular to the price variables: further confirmation that time is a dimension separate from price/quantity.
+
+In your context, the PC1–PC2 plane provides a simple map: the horizontal direction orders the observations according to economic positioning (prices vs. volumes/weight), the vertical direction according to seasonality (calendar phase). It is an effective basis for: (i) creating segments with different pricing strategies and purchasing intensity, (ii) highlighting products or periods with strong seasonal responses, keeping calendar effects separate from pricing effects.
+
+```{r}
+pcvar  <- pca$sdev^2              
+pcvarE <- pcvar / sum(pcvar)      
+kaiser <- which(pcvar > 1)    
+
+par(mfrow=c(1,2))
+plot(pcvarE, type="b", ylim=c(0,1),
+     xlab="Componente Principale", ylab="Quota di Varianza",
+     main="Scree plot")
+abline(h=0.1, lty=3, col="gray70")  
+
+plot(cumsum(pcvarE), type="b", ylim=c(0,1),
+     xlab="Componente Principale", ylab="Varianza Cumulata",
+     main="Cumulative Scree plot")
+abline(h=0.80, lty=2, col="gray50") 
+
+kaiser
+round(pcvarE, 3)
+round(cumsum(pcvarE), 3)
+
+```
+
+
+Choosing the number of components. 
+The Figure above shows the scree plot and the corresponding cumulative curve of the explained variances. The first component (PC1) explains approximately 31% of the variance, the second (PC2) 19%; following, PC3 ≈ 15% and PC4 ≈ 14%. The scree plot highlights a bend between the third and fourth components: after PC3 the slope flattens, indicating increasingly marginal contributions. The cumulative curve (CPVE, Cumulative Proportion of Variance Explained) confirms this picture: CPVE(3) = 65.3%, CPVE(4) = 79.8% (~80%), a threshold typically adopted as a compromise between parsimony and completeness of information; with only three components, the figure would stop at around 65%.
+There are several criteria for component selection: the scree plot (looking for the "elbow"), the cumulative curve/CPVE (threshold, e.g., 70–90%), and the Kaiser rule (eigenvalues > 1). In our case, the Kaiser rule formally suggests two components; however, this criterion is known to sometimes be overly restrictive on standardized data. Since PC3 is still clearly interpretable (size of price/mix mismatch) and PC4 refines the seasonal component, retaining four components allows us to describe the entire phenomenon (economics + seasonality) without excessively sacrificing parsimony. Subsequent components explain small shares and do not add robust insights.
+
+## 3.2 Cluster Analysis
+
+Cluster Analysis is a multivariate technique used to group observations into clusters based on them
+similarities. The goal is to identify subgroups within the data. 
+
+## 3.2.1 Assessing clustering tendency
+
+Before applying any clustering method, it’s important to evaluate if dataset contains meaningful clusters or not.
+
+
+```{r}
+Xz <- scale(X) |> as.data.frame(); names(Xz) <- vars
+pairs.panels(
+  Xz,
+  main      = "Original space — Bivariate scatter plots",
+  method    = "spearman",
+  digits    = 2,
+  pch       = 16, cex = 0.6,
+  col       = grDevices::adjustcolor("#1f77b4", alpha.f = 0.5),
+  hist.col  = "#cfe3f3",
+  density   = TRUE, rug = FALSE,
+  smooth    = TRUE,
+  ellipses  = FALSE,
+  lm        = FALSE,
+  cex.labels= 1.1, cex.cor = 1.0
+)
+
+```
+
+
+
+```{r}
+fast_hopkins <- function(M, m = 300, k = 1, seed = 1) {
+  set.seed(seed)
+  M <- as.matrix(M)
+  n <- nrow(M); p <- ncol(M)
+  m <- min(m, n-1)
+
+  
+  idx <- sample(n, m)
+  w <- get.knnx(M, M[idx, , drop = FALSE], k = k + 1)$nn.dist[, k + 1]
+
+  
+  mins <- apply(M, 2, min); maxs <- apply(M, 2, max)
+  U <- matrix(runif(m * p), m, p)
+  U <- sweep(U, 2, (maxs - mins), `*`)
+  U <- sweep(U, 2, mins, `+`)
+  u <- get.knnx(M, U, k = k)$nn.dist[, k]
+
+  sum(u) / (sum(u) + sum(w))
+}
+
+H <- fast_hopkins(Xz, m = 300)   
+H
+```
+```{r}
+set.seed(1)
+m   <- min(600, nrow(Xz))
+idx <- sample(nrow(Xz), m)
+Xs  <- Xz[idx, , drop = FALSE]
+
+D   <- dist(Xs, method = "euclidean")
+hc  <- hclust(D, method = "ward.D2")
+ord <- hc$order
+Dord <- as.dist(as.matrix(D)[ord, ord])
+
+fviz_dist(
+  Dord,
+  show_labels = FALSE,
+  gradient = list(low = "red", mid = "white", high = "blue")
+) +
+  labs(title = "Online Retail data\nOrdered Dissimilarity Matrix")
+```
+The scatter of standardized variables shows continuous clouds without sharp 2D separations, yet two clear structural directions emerge: an economic axis (price ↔ quantity/weight) and a nearly orthogonal seasonal axis. The Hopkins statistic is H = 0.988, well above 0.60, indicating a strong intrinsic tendency to form clusters—so the lack of obvious gaps in the 2D scatter is only apparent: the dataset is clusterable. The Ordered Dissimilarity Matrix (VAT/ODM) further supports this: the diagonal displays light square blocks separated by darker bands, consistent with several dense groups and a few idiosyncratic cases/outliers (thin blue streaks). Overall, the evidence points to 3–4 macro-clusters (with possible substructure).
+
+
+## 3.2.2 Optimal number of clusters
+Using both Euclidean and Manhattan distance, according to different clustering methods, the optimal
+number of clusters will be computed.
+
+## 3.2.2.1 Hierarchical method
+## 3.2.2.1.1 Average linkage method and Euclidean distance
+
+```{r}
+set.seed(1)
+m  <- min(800, nrow(Xz))       
+Xs <- Xz[sample(nrow(Xz), m), , drop = FALSE]
+
+
+set.seed(1)
+nb_aver_eu <- NbClust(
+  data    = as.matrix(Xs),
+  distance= "euclidean",
+  min.nc  = 2,
+  max.nc  = 8,
+  method  = "average",
+  index   = "all"          
+)
+
+z_nbclust <- function(nb) {
+  
+  kvec <- suppressWarnings(as.numeric(nb$Best.nc[1, ]))
+  kvec <- kvec[is.finite(kvec)]
+  tab  <- sort(table(kvec), decreasing = TRUE)
+  df   <- data.frame(k = as.integer(names(tab)), votes = as.integer(tab))
+
+  ggplot(df, aes(k, votes)) +
+    geom_col(fill = "#1f77b4") +
+    geom_text(aes(label = votes), vjust = -0.2, size = 3) +
+    scale_x_continuous(breaks = df$k) +
+    labs(title = "NbClust — Majority rule",
+         x = "Number of clusters (k)",
+         y = "Number of criteria voting for k") +
+    theme_classic()
+}
+
+z_nbclust(nb_aver_eu) +
+  labs(subtitle = "H.C. - Average linkage method and Euclidean distance",
+       cex.sub  = 0.5)
+```
+```{r}
+
+eucl.D       <- dist(Xs, method = "euclidean")
+res.aver.eu  <- hclust(eucl.D, method = "average")
+
+grp.aver.eu <- cutree(res.aver.eu, k = 2)
+table(grp.aver.eu)
+
+
+fviz_dend(res.aver.eu, k = 2,
+          cex = 0.5,
+          k_colors = c("#2E9FDF", "#FC4E07"),
+          color_labels_by_k = TRUE,
+          rect = TRUE) +
+  labs(title = "Dendrogram",
+       subtitle = "H.C. - Average linkage method and Euclidean distance, K=2",
+       cex.subtitle = 0.5)
+
+
+cor(eucl.D, cophenetic(res.aver.eu))
+```
+We estimated k with NbClust on standardized data. Both Dindex and Hubert identify an "elbow" in the second differences around
+k=4 (with an additional shoulder at k=6). NbClust's majority rule assigns the most votes to k=2, followed by k=4. The dendrogram cut at k=2, however, produces an extremely unbalanced partition (792 vs. 8 observations), typical of the isolation of a few outliers; the Cophenetic correlation (0.801) confirms the quality of the tree but not the relevance of k=2. Consistent with the standardized scatter, the Hopkins statistic (H = 0.988), and the Ordered Dissimilarity Matrix, we adopt k=4 as a compromise between parsimony and segment interpretability; solutions with k=6 only provide a finer subdivision of the same macro-groups.
+
+
+```{r}
+grp.aver.eu4 <- cutree(res.aver.eu, k = 4)
+table(grp.aver.eu4)
+
+
+fviz_dend(res.aver.eu, k = 4, cex = 0.5,
+          k_colors = c("#2E9FDF","#FC4E07","#3CB371","#9467BD"),
+          color_labels_by_k = TRUE, rect = TRUE) +
+  labs(title = "Dendrogram",
+       subtitle = "H.C. - Average linkage, Euclidean distance, K=4")
+
+
+fviz_cluster(list(data = Xs, cluster = grp.aver.eu4),
+             palette = c("#2E9FDF","#FC4E07","#3CB371","#9467BD"),
+             ellipse.type = "convex", geom = "point", repel = TRUE,
+             show.clust.cent = FALSE, ggtheme = theme_minimal()) +
+  labs(title = "PCs space",
+       subtitle = "H.C. - Average linkage and Euclidean distance, K=4")
+
+```
+
+```{r}
+
+stopifnot(length(grp.aver.eu4) == nrow(Xs))
+
+pal  <- c("#2E9FDF", "#FC4E07", "#3CB371", "#9467BD")
+pchv <- c(16, 17, 15, 3)[as.integer(grp.aver.eu4)]          
+cols <- grDevices::adjustcolor(pal[as.integer(grp.aver.eu4)], alpha.f = 0.5)
+
+pairs(
+  Xs,                                  
+  gap      = 0,
+  pch      = pchv,
+  col      = cols,
+  cex      = 0.6,
+  main     = "Original space (standardized)\nH.C. - Average linkage method and Euclidean distance, K=4",
+  cex.main = 0.9
+)
+
+
+par(xpd = NA)
+legend("topright", inset = 0.02, title = "Cluster (K=4)",
+       pch = c(16,17,15,3), col = pal, legend = c("1","2","3","4"), bty = "n")
+par(xpd = FALSE)
+
+```
+
+H.C. – Average linkage, Euclidean distance (K = 4).
+On the standardized dataset, the choice of K=4 is supported by several lines of evidence: Hopkins = 0.988 (strong clustering tendency), clear blocks in the VAT/ODM, and NbClust (peaks in the Dindex/Hubert second differences around k≈4; the majority rule sees 2 and 4 as neighbors). The cut at K=2 instead produces an unbalanced partition (792 vs. 8) that isolates an "anomalous" micro-group: useful for diagnosis, poor for segmentation. With K=4, four interpretable macro-profiles emerge.
+
+What the graphs show.
+In the PC1–PC2 plane (explained variance: 31.2% and 18.7%) the clusters are arranged coherently: the bulk (cluster 1) is on the left along PC1 → lower/moderate prices and higher volumes; the three smaller groups on the right (clusters 2–4) are premium/low-volume with different intensity and slight modulation along PC2 (seasonality). The pairs plot in the original space confirms: the “premium” clusters concentrate high log_UnitPrice and z_UnitPrice_in_SKU and lower log_Quantity; season_sin/cos are not primary drivers of separation.
+
+To evaluate the goodness of clustering algorithm results, internal and external validation measures will be analysed.
+
+## Internal validation measures: silhouette width and Dunn index 
+
+```{r}
+grp4   <- cutree(res.aver.eu, k = 4)
+sil4   <- silhouette(grp4, eucl.D)
+summary(sil4)$avg.width
+fviz_silhouette(sil4, palette = "jco", ggtheme = theme_classic()) +
+  labs(subtitle = "H.C. - Average linkage & Euclidean distance, K = 4")
+
+cat("Avg silhouette  K=4:", round(summary(sil4)$avg.width, 3), "\n")
+```
+```{r}
+silinfo4  <- summary(sil4)
+
+silinfo4$avg.width
+silinfo4$clus.avg.widths
+silinfo4$clus.sizes
+
+neg_idx4  <- which(sil4[, "sil_width"] < 0)
+neg4      <- sil4[neg_idx4, , drop = FALSE]
+neg4
+table(Cluster = neg4[, "cluster"])
+length(neg_idx4)
+```
+The silhouette trend suggests an overall legible but not perfectly separated structure. The mean of 0.47 falls in the "fair" range: above the threshold of pure chance (≈ 0.25) and below the clear separation area (> 0.5). In other words, the clusters exist and are interpretable, but they present areas of contact.
+
+This reading is consistent with the cluster distribution.
+
+* C1 (n=783, avg = 0.47) is the bulk: compact, with many points between 0.4 and 0.6. It is the "economic" core with lower/moderate prices and higher volumes, already revealed in PCA.
+* C2 (n=9, avg = 0.23) and C4 (n=7, avg = 0.26) show weak cohesion: they are premium/low-volume micro-groups close to the bulk; their lower silhouette indicates that part of their density is "recalled" by the large cluster C1.
+* C3 (n=1, avg = 0.00) is a singleton: more than a cluster, it is an isolated outlier that the hierarchical model has left as an independent leaf.
+
+The 20 negative silhouettes (≈2.5% of the sample) are almost all concentrated in C1 and have neighbors in C2 or C4: they are frontier observations, likely with "hybrid" profiles (relatively high price but not high enough to stabilize among premiums, or lines with high share but quantities still close to bulk). The presence of a few negative cases is normal in real segmentations and does not call into question the stability of the groups; however, it points to local substructures and gradual transitions along the economic axis.
+
+Overall, the internal validation confirms the usefulness of K=4: four interpretable macro-profiles are gained (bulk + three premium declinations) despite imperfect separation in the tails. Operationally: (i) treat C3 as an anomaly/single case; (ii) consider borderlines (silhouette < 0) as candidates for reassignment with a robust partitional method (e.g. PAM on standardized data or PC1–PC4, reassigning to the closest medoid); (iii) alternatively, test K=3 as the most parsimonious solution if the business prefers to merge the two micro-groups closest to C1. In any case, the quality (avg silhouette ≈ 0.47)** is consistent with previous evidence (high Hopkins, blocks in ODM) and supports the use of K=4 for segment reading.
+```{r}
+
+D_eucl <- dist(Xs, method = "euclidean")
+
+
+cl4 <- cutree(res.aver.eu, k = 4)
+
+stats4 <- cluster.stats(D_eucl, cl4)
+
+stats4$dunn
+
+```
+0.199 indicates moderate separation: clusters exist but have areas of contact. This is fully consistent with the mean silhouette = 0.47. Good readability of the bulk cluster (C1) and three small but close "premium" clusters.
+
+## External validation measures: confusion matrix, correct Rand index, Meila’s IV index
+```{r}
+
+idx_used <- suppressWarnings(as.integer(rownames(Xs)))
+stopifnot(!any(is.na(idx_used)), length(idx_used) == nrow(Xs))
+
+
+Country <- df$Country[idx_used]                      
+Country <- fct_explicit_na(factor(Country), na_level = "Unknown")
+Country <- fct_lump(Country, prop = 0.02)            
+
+
+cm_counts <- table(Country, grp.aver.eu4)
+cm_props  <- round(prop.table(cm_counts, 1), 3)
+
+cm_counts
+cm_props
+
+
+chi <- suppressWarnings(chisq.test(cm_counts))
+cramers_v <- sqrt(chi$statistic / (sum(cm_counts) * (min(nrow(cm_counts), ncol(cm_counts)) - 1)))
+chi$p.value; cramers_v
+
+```
+Confusion matrix
+
+The matrix shows that almost all observations, across all countries, fall into cluster 1: Germany 100% (23/23) in C1; United Kingdom 97.9% in C1 with residues in C2 (1.1%) and C4 (1.0%); Other 96.9% in C1 with traces in C2 (1.5%) and in the singleton C3 (1.5%). This profile is consistent with our reading: the three “premium/low-volume” clusters (C2–C4) are small and transversal to geography, while the bulk (C1) dominates everywhere. The association test confirms the absence of a substantial link (Cramér’s V ≈ 0.05, very weak effect); furthermore, the presence of many cells with low/zero counts suggests that the χ² should be interpreted with caution. Conclusion: Country does not explain the partition; The clusters mainly reflect the economic dimension (price ↔ quantity/line weight) highlighted by PCA and internal validations.
+
+
+
+```{r}
+D_eucl <- dist(Xs, "euclidean")
+
+
+cl_k4 <- cutree(res.aver.eu, k = 4)
+
+idx_used <- as.integer(rownames(Xs))
+country_fac <- factor(df$Country[idx_used], exclude = NULL)
+
+country_num <- as.integer(country_fac)
+
+
+cs_k4 <- cluster.stats(D_eucl, clustering = country_num, alt.clustering = cl_k4)
+cs_k4$corrected.rand
+
+adjustedRandIndex(country_fac, cl_k4)
+
+```
+Corrected Rand Index (ARI)
+
+The Corrected Rand Index obtained is ≈ 0.0029 (the same value with both cluster.stats and adjustedRandIndex). Since the ARI is 1 for perfect agreement and ≈ 0 when agreement is less than chance, this result indicates that cluster assignment is virtually independent of country. This result is perfectly consistent with the confusion matrix and Cramér's V ≈ 0.05: the clusters capture economic differences common to various countries, not geographic patterns. It should be noted that the ARI does not assess the intrinsic quality of the clustering (for that, we use silhouette ≈ 0.47, Dunn ≈ 0.20, Hopkins 0.988, ODM), but only the concordance with an external label: here, the concordance is almost zero, as expected.
+
+```{r}
+
+cl_k4 <- cutree(res.aver.eu, k = 4)
+
+vi_k4 <- cluster.stats(D_eucl, clustering = country_num, alt.clustering = as.integer(cl_k4))$vi
+
+vi_k4
+
+```
+VI = 0 means identical partitions, while higher values indicate greater disagreement. With VI = 0.714, the shared information between countries and clusters is low: the segmentation does not follow geography. The result is perfectly consistent. The quality of the partition therefore remains to be judged with internal measures.
+
+## 3.2.2.1.2 Average linkage method and Manhattan distance
+
+```{r}
+set.seed(1)
+nb_aver_ma <- NbClust(as.matrix(Xs), distance = "manhattan", min.nc = 2, max.nc = 8,
+                      method = "average", index = "all")
+
+z_nbclust(nb_aver_ma) +
+  labs(subtitle = "H.C. - Average linkage method and Manhattan distance", cex.sub = 0.5)
+
+```
+
+```{r}
+
+manh.D       <- dist(Xs, method = "manhattan")
+res.aver.ma  <- hclust(manh.D, method = "average")
+
+
+grp.aver.ma  <- cutree(res.aver.ma, k = 2)
+table(grp.aver.ma)
+
+fviz_dend(res.aver.ma, k = 2,
+          cex = 0.5,
+          k_colors = c("#2E9FDF", "#FC4E07"),
+          color_labels_by_k = TRUE,
+          rect = TRUE) +
+  labs(title = "Dendrogram",
+       subtitle = "H.C. - Average linkage method and Manhattan distance, K=2",
+       cex.sub = 0.5)
+
+cor(manh.D, cophenetic(res.aver.ma))
+
+```
+NbClust.
+With distance L1 (Manhattan), the criteria primarily favor K = 2 (8 votes), with a second peak at K = 8 (6 votes). The Hubert and Dindex trends decrease with elbows/second differences in the K ≈ 4–6 range and a marked decline toward 7–8 (signal of possible oversegmentation at the tail). In summary, L1 confirms a structure with a dominant bulk and few distant points; the extreme indications (K = 2 or K = 8) are not the most interpretable.
+
+Dendrogram (K = 2).
+The cut yields 793 vs. 7 observations: a macro-cluster and a micro-group (outlier/premium), exactly as with the Euclidean. The Cophenetic correlation = 0.760 is good but slightly lower than the Euclidean one (~0.80), indicating that the tree with L1 represents the distances a little less faithfully, though still adequate.
+
+The Manhattan metric, which is more robust to outliers, doesn't change the story: the "bulk + micro-groups" pattern persists. For analysis and profiling, we therefore maintain K = 4 (a solution already justified by Hopkins/ODM and Silhouette/Dunn), while K = 2 remains a case of under-segmentation that isolates only a few cases. High-K proposals (7–8) are likely over-fits and do not add robust insights.
+
+```{r}
+grp.aver.ma4 <- cutree(res.aver.ma, k = 4)
+stopifnot(length(grp.aver.ma4) == nrow(Xs))
+
+pal  <- c("#2E9FDF", "#FC4E07", "#3CB371", "#9467BD")
+cols <- grDevices::adjustcolor(pal[grp.aver.ma4], alpha.f = 0.5)
+pchv <- c(16, 17, 15, 3)[grp.aver.ma4]  
+
+pairs(
+  Xs,
+  gap = 0,
+  pch = pchv,
+  col = cols,
+  cex = 0.6,
+  main = "Original space (standardized)\nH.C. - Average linkage & Manhattan distance, K=4",
+  cex.main = 0.9
+)
+
+legend("topright", inset = 0.02, bty = "n", title = "Cluster (K=4)",
+       pch = c(16,17,15,3), col = pal, legend = c("1","2","3","4"))
+
+```
+```{r}
+fviz_dend(res.aver.ma, k = 4,
+          cex = 0.5,
+          k_colors = c("#2E9FDF", "#FC4E07"),
+          color_labels_by_k = TRUE,
+          rect = TRUE) +
+  labs(title = "Dendrogram",
+       subtitle = "H.C. - Average linkage method and Manhattan distance, K=4",
+       cex.sub = 0.5)
+```
+
+```{r}
+grp.aver.ma4 <- cutree(res.aver.ma, k = 4)
+stopifnot(length(grp.aver.ma4) == nrow(Xs))  
+
+fviz_cluster(
+  list(data = Xs, cluster = grp.aver.ma4),
+  palette        = c("#2E9FDF", "#FC4E07", "#3CB371", "#9467BD"),
+  ellipse.type   = "convex",
+  geom           = "point",
+  repel          = TRUE,
+  show.clust.cent= FALSE,
+  ggtheme        = theme_minimal()
+) +
+  labs(
+    title    = "PCs space",
+    subtitle = "H.C. - Average linkage method and Manhattan distance, K=4",
+    cex.sub  = 0.5
+  )
+
+```
+In the color pairs plot, cluster 1 (blue) represents the bulk: moderate prices (log_UnitPrice, z_UnitPrice_in_SKU around 0), relatively higher volumes (log_Quantity), and no marked seasonality. Cluster 3 (green) is clearly recognizable: high prices (high log_UnitPrice and z_UnitPrice_in_SKU), low volumes (low log_Quantity), and sometimes higher line weights (qty_share_inv)—the typical premium/low-volume profile. Clusters 2 (orange) and 4 (purple) have very few cases and behave more like outliers/singletons than true segments. The seasonal variables (season_sin/cos) do not discriminate substantially.
+In the main plane (PC1 ≈ economic axis price↔quantity; PC2 ≈ seasonality), cluster 3 is separated to the right along PC1, while cluster 1 occupies the central-left area. Micro-clusters 2 and 4 remain isolated points at the edge of the bulk. The fact that, with Manhattan (L1 metric more robust to outliers), the same pattern emerges as seen with Euclidea—bulk + premium micro-group—confirms the stability of the structure and the primarily economic nature of the separation; L1 tends, if anything, to consolidate the extremes into a single, well-defined premium group and relegate the rest to rare cases. Overall, Manhattan confirms the conclusions obtained with Euclidea.
+
+## Internal validation measures: silhouette width and Dunn index
+
+```{r}
+grp.aver.ma4 <- cutree(res.aver.ma, k = 4)
+
+
+sil_ma4     <- silhouette(grp.aver.ma4, manh.D)
+silinfo_ma4 <- summary(sil_ma4)
+
+
+silinfo_ma4$avg.width
+
+
+silinfo_ma4$clus.avg.widths
+silinfo_ma4$clus.sizes
+
+
+neg_idx_ma4 <- which(sil_ma4[, "sil_width"] < 0)
+sil_ma4[neg_idx_ma4, , drop = FALSE]
+length(neg_idx_ma4)
+table(cluster = sil_ma4[neg_idx_ma4, "cluster"],
+      neighbor = sil_ma4[neg_idx_ma4, "neighbor"])
+
+
+fviz_silhouette(sil_ma4, palette = "jco", ggtheme = theme_classic()) +
+  labs(subtitle = "H.C. - Average linkage & Manhattan distance, K = 4",
+       cex.sub = 0.5)
+
+```
+
+The average silhouette is 0.55, which is good (above the 0.5 threshold). Compared to the Euclidean version (0.47), the Manhattan (L1) increases separation: it is more robust against outliers, consolidates the bulk, and detaches the premium group better.
+
+```{r}
+
+grp.aver.ma4 <- cutree(res.aver.ma, k = 4)
+
+dunn_ma4 <- cluster.stats(manh.D, grp.aver.ma4)$dunn
+
+c(Dunn_K4 = dunn_ma4)
+```
+
+Dunn = 0.176 conferma una segmentazione credibile ma non “cristallina”: un bulk ben definito e un gruppo premium vicino al bulk, con due singleton.
+
+## External validation measures: confusion matrix, correct Rand index, Meila’s IV index
+
+```{r}
+
+
+
+grp.aver.ma4 <- cutree(res.aver.ma, k = 4)
+
+
+idx_used <- as.integer(rownames(Xs))
+Country  <- factor(df$Country[idx_used], exclude = NULL) |>
+            fct_explicit_na("Unknown") |>
+            fct_lump(prop = 0.02)
+
+
+cm_ma_counts <- table(Country, grp.aver.ma4)
+cm_ma_props  <- round(prop.table(cm_ma_counts, 1), 3)
+
+cm_ma_counts
+cm_ma_props
+
+
+chi_ma    <- suppressWarnings(chisq.test(cm_ma_counts))
+cramer_ma <- sqrt(chi_ma$statistic / (sum(cm_ma_counts) * (min(nrow(cm_ma_counts), ncol(cm_ma_counts)) - 1)))
+chi_ma$p.value; cramer_ma
+
+```
+Confusion matrix
+Even with the Manhattan metric, the clusters are transversal to geography: the partition is not “Country-driven” but reflects the economic dimension
+
+```{r}
+
+cl_ma4 <- cutree(res.aver.ma, k = 4)
+
+
+idx_used    <- as.integer(rownames(Xs))
+country_fac <- factor(df$Country[idx_used], exclude = NULL)
+country_num <- as.integer(country_fac)
+
+
+ari_ma4 <- cluster.stats(manh.D, clustering = country_num, alt.clustering = as.integer(cl_ma4))$corrected.rand
+ari_ma4
+
+
+
+```
+Corrected Rand Index
+The value close to zero confirms that the segmentation is not geo-driven: the clusters do not replicate countries.
+
+```{r}
+
+vi_ma4 <- cluster.stats(manh.D, clustering = country_num, alt.clustering = as.integer(cl_ma4))$vi
+vi_ma4
+
+```
+Meila’s VI Index
+With VI = 0.658 the shared information between Country and clusters is low: the two classifications do not substantially coincide
+
+
+## 3.2.2.1.3 Complete linkage method and Euclidean distance
+
+```{r}
+set.seed(1)
+nb_comp_eu <- NbClust(as.matrix(Xs), distance = "euclidean",
+                      min.nc = 2, max.nc = 8, method = "complete", index = "all")
+
+z_nbclust(nb_comp_eu) +
+  labs(subtitle = "H.C. - Complete linkage method and Euclidean distance", cex.sub = 0.5)
+
+```
+```{r}
+
+res.comp.eu <- hclust(eucl.D, method = "complete")
+
+grp.comp.eu <- cutree(res.comp.eu, k = 2)
+table(grp.comp.eu)
+
+
+fviz_dend(res.comp.eu, k = 2,
+          cex = 0.5,
+          k_colors = c("#2E9FDF", "#FC4E07"),
+          color_labels_by_k = TRUE,
+          rect = TRUE) +
+  labs(title = "Dendrogram",
+       subtitle = "H.C. - Complete linkage method and Euclidean distance, K=2",
+       cex.sub = 0.5)
+
+cor(eucl.D, cophenetic(res.comp.eu))
+
+```
+
+  NbClust.   With  complete linkage , the criteria vote mostly at   K = 2   (  11   votes), with a second peak at   K = 5   (  9   votes). The   Hubert   and   Dindex   trends decrease with "elbows" around   K ≈ 5  : signs of possible under-segmentation at   K = 2   and over-segmentation at the tail.
+
+  Dendrogram (K = 2).   The cut produces   794 vs. 6   observations: a   macro-cluster   and a very compact   micro-group  , even smaller than what was seen with  average . This is consistent with the nature of  complete , which favors   very compact   clusters and tends to quickly separate the   most cohesive   points (typical "premium/outliers").
+
+  Cophenetic correlation.     0.653   (cor(eucl.D, cophenetic(res.comp.eu))) →   moderate   fidelity of the tree to the distances; lower than  average–Euclid.  (\~0.80) and  average–Manhattan  (\~0.76). Therefore, the hierarchical representation with  complete  is slightly less accurate than the geometry of the data.
+
+  Conclusion.   Even with  complete–Euclid. , the   bulk + micro-group   pattern emerges; the algorithm emphasizes the compact group of “premium/outlier” cases, but the   K = 2   solution remains   uninformative   for profiling. Operationally, we confirm   K = 4   (robust with silhouette \~0.55 and Dunn \~0.18 with L1).
+
+
+
+```{r}
+
+grp.comp.eu4 <- cutree(res.comp.eu, k = 4)
+stopifnot(length(grp.comp.eu4) == nrow(Xs))  
+
+
+pal  <- c("#2E9FDF", "#FC4E07", "#3CB371", "#9467BD")
+cols <- grDevices::adjustcolor(pal[grp.comp.eu4], alpha.f = 0.5)
+pchv <- c(16, 17, 15, 3)[grp.comp.eu4]
+
+pairs(
+  Xs, gap = 0, pch = pchv, col = cols, cex = 0.6,
+  main = "Original space (standardized)\nH.C. - Complete linkage & Euclidean distance, K=4",
+  cex.main = 0.9
+)
+
+legend("topright", inset = 0.02, bty = "n", title = "Cluster (K=4)",
+       pch = c(16,17,15,3), col = pal, legend = c("1","2","3","4"))
+
+```
+```{r}
+fviz_cluster(
+  list(data = Xs, cluster = grp.comp.eu4),
+  palette        = c("#2E9FDF", "#FC4E07", "#3CB371", "#9467BD"),
+  ellipse.type   = "convex",
+  geom           = "point",
+  repel          = TRUE,
+  show.clust.cent= FALSE,
+  ggtheme        = theme_minimal()
+) +
+  labs(
+    title    = "PCs space",
+    subtitle = "H.C. - Complete linkage method and Euclidean distance, K=4",
+    cex.sub  = 0.5
+  )
+
+```
+Visually, in PC1–PC2 C4 is well separated from the bulk (C1) along the economic axis (PC1), C2 is a band of partial overlap with the bulk, C3 is small but distinct on PC2 (seasonality/mix). Quantitatively, the mean silhouette = 0.55 (good) with ~20 negative points ≈ 2.5% concentrated at the C1–C4 border; the Dunn coefficient = 0.176 indicates a moderate separation (worst-case penalized by large bulk and border with the premium). The Cophenetic correlation is ~0.80 with average–Euclid., ~0.76 with average–Manhattan and ~0.65 with complete–Euclid.: adequate trees but with a slightly better faithful representation for average. 
+The clusters are well separated but not perfectly (bulk + premium + niche).
+
+## Internal validation measures: silhouette width and Dunn index
+```{r}
+
+sil_comp_eu4  <- silhouette(grp.comp.eu4, eucl.D)
+silinfo_comp4 <- summary(sil_comp_eu4)
+
+silinfo_comp4$avg.width      
+silinfo_comp4$clus.avg.widths  
+silinfo_comp4$clus.sizes       
+
+
+neg_idx_comp4 <- which(sil_comp_eu4[, "sil_width"] < 0)
+sil_comp_eu4[neg_idx_comp4, , drop = FALSE]
+length(neg_idx_comp4)
+table(cluster  = sil_comp_eu4[neg_idx_comp4, "cluster"],
+      neighbor = sil_comp_eu4[neg_idx_comp4, "neighbor"])
+
+
+fviz_silhouette(sil_comp_eu4, palette = "jco", ggtheme = theme_classic()) +
+  labs(subtitle = "H.C. - Complete linkage & Euclidean distance, K = 4", cex.sub = 0.5)
+
+
+
+```
+
+```{r}
+dunn_comp4 <- cluster.stats(eucl.D, grp.comp.eu4)$dunn
+dunn_comp4
+```
+With complete–Euclidean, the K = 4 partition maintains the bulk (C1) + mid-segment (C2) + two small, cohesive clusters (C3–C4) scheme. Internal measures indicate good cohesion of the smaller clusters and boundaries between the bulk and mid-segment.
+
+## External validation measures: confusion matrix, correct Rand index, Meila’s IV index 
+
+```{r}
+
+idx_used <- as.integer(rownames(Xs))
+
+cm_comp_counts <- table(country_fac , grp.comp.eu4)
+cm_comp_props  <- round(prop.table(cm_comp_counts, 1), 3)
+
+cm_comp_counts
+cm_comp_props
+
+
+```
+Confusion matrix
+Segmentation does not follow geography: the three smaller clusters (C2–C4) appear as cross-country traces, while the bulk C1 dominates everywhere. Differences between countries are marginal and often based on a few units.
+
+```{r}
+
+ari_comp <- adjustedRandIndex(country_fac, grp.comp.eu4)
+ari_comp
+
+
+
+```
+Corrected Rand Index
+ARI = 0.116 → very low agreement (close to chance).
+```{r}
+vi_comp <- cluster.stats(eucl.D,
+                         clustering     = as.integer(country_fac),
+                         alt.clustering = as.integer(grp.comp.eu4))$vi
+vi_comp
+
+```
+Meila’s VI
+0.8553789 confirms that the cluster partition is largely independent of Country
+
+## 3.2.2.1.4 Complete linkage method and Manhattan distance
+
+```{r}
+set.seed(1)
+nb_comp_ma <- NbClust(as.matrix(Xs), distance = "manhattan",
+                      min.nc = 2, max.nc = 8, method = "complete", index = "all")
+
+z_nbclust(nb_comp_ma) +
+  labs(subtitle = "H.C. - Complete linkage method and Manhattan distance", 
+       cex.sub = 0.5)
+
+```
+```{r}
+manh.D <- dist(Xs, method = "manhattan")
+res.comp.man <- hclust(manh.D, method = "complete")
+
+
+grp.comp.man.k2 <- cutree(res.comp.man, k = 2)
+table(grp.comp.man.k2)
+
+fviz_dend(res.comp.man, k = 2,
+          k_colors = c("#2E9FDF", "#FC4E07"),
+          color_labels_by_k = TRUE, rect = TRUE) +
+  labs(title = "Dendrogram",
+       subtitle = "H.C. - Complete linkage method and Manhattan distance, K=2",
+       cex.sub = 0.5)
+
+cor(manh.D, cophenetic(res.comp.man))
+```
+The NbClust result assigns the majority of votes to k=2, but this configuration produces an extremely unbalanced partition (794 vs. 6 units) and is therefore difficult to interpret; for this reason, it was discarded. The Dindex and Hubert indices show an "elbow" in the area k=3−4, and the Cophenetic correlation of the dendrogram is moderate (≈0.46), suggesting that k values greater than 2 are more informative. Consistent with previous analyses (where the best solutions fall at
+k=4), we adopt k=4 as the final configuration for Complete+Manhattan, which provides more balanced and describable groups.
+k=3 appears to be a plausible alternative indicated by several indices; the qualitative results do not change substantially, but k=4 ensures a more granular segmentation while maintaining good separation between the groups.
+```{r}
+grp.comp.man.k4 <- cutree(res.comp.man, k = 4)
+table(grp.comp.man.k4)
+
+
+fviz_dend(res.comp.man, k = 4,
+          k_colors = c("#2E9FDF", "#FC4E07", "#E7B800", "#00AFBB"),
+          color_labels_by_k = TRUE,
+          rect = TRUE) +
+  labs(title = "Dendrogram",
+       subtitle = "H.C. - Complete linkage method and Manhattan distance, K=4",
+       cex.sub = 0.5)
+
+pairs(as.data.frame(Xs),
+      gap = 0,
+      pch = as.integer(grp.comp.man.k4),
+      main = "Standardized space\nH.C. - Complete linkage method and Manhattan distance, K=4",
+      cex.main = 0.7,
+      col = c("#2E9FDF","#FC4E07","#E7B800","#00AFBB")[grp.comp.man.k4])
+
+legend("topright",
+       legend = paste("Cluster", 1:4),
+       col = c("#2E9FDF","#FC4E07","#E7B800","#00AFBB"),
+       pch = 1:4, bty = "n", cex = 0.8)
+```
+
+```{r}
+
+grp.comp.man4 <- cutree(res.comp.man, k = 4)
+
+
+fviz_cluster(
+  list(data = Xs, cluster = grp.comp.man4),
+  palette         = c("#2E9FDF", "#FC4E07", "#3CB371", "#9467BD"),
+  ellipse.type    = "convex",
+  geom            = "point",
+  repel           = TRUE,
+  show.clust.cent = FALSE,
+  ggtheme         = theme_minimal()
+) +
+  labs(
+    title    = "PCs space",
+    subtitle = "H.C. - Complete linkage method and Manhattan distance, K=4",
+    cex.sub  = 0.5
+  )
+
+```
+In the case of Complete linkage + Manhattan distance, the cut at k = 4 produces a legible segmentation consistent with the rest of the study.
+
+Dendrogram: the identified cut clearly separates a "compact" branch (cluster 4, purple) from three denser branches; the hierarchical structure suggests that clusters 1 and 3 are more closely related to each other than the other two.
+
+PCs space (fviz_cluster): the convex hulls show four regions with good separation:
+-cluster 2 (orange) occupies a distinct area on the left;
+-cluster 4 (purple) is well isolated on the right;
+-clusters 1 (light blue) and 3 (green) are contiguous and show partial overlap, consistent with the proximity observed in the dendrogram (possible subgroups of the same segment).
+
+Pairs plot on Xs (standardized space): differences between clusters emerge mainly on variables related to price (log_UnitPrice, z_UnitPrice_in_SKU) and share/volume (log_Quantity, qty_share_inv). Cluster 2 tends towards lower price values ​​and higher quantities, 4 shows extreme combinations on some components, while 1 and 3 differ more subtly on pairs of variables (consistent with their partial overlap in the PCs).
+
+## Internal validation measures: silhouette width and Dunn index
+
+```{r}
+
+sil_comp.man <- silhouette(grp.comp.man.k4, manh.D)
+
+
+silinfo_comp.man <- list(
+  avg.width      = mean(sil_comp.man[, "sil_width"]),
+  clus.avg.widths= tapply(sil_comp.man[, "sil_width"], grp.comp.man.k4, mean)
+)
+
+
+silinfo_comp.man$avg.width
+silinfo_comp.man$clus.avg.widths
+table(grp.comp.man.k4)  
+
+
+fviz_silhouette(
+  sil_comp.man,
+  palette = "jco",
+  ggtheme = theme_classic(),
+  print.summary = TRUE
+) + labs(
+  subtitle = "H.C. - Complete linkage method and Manhattan distance, K=4",
+  cex.sub = 0.5
+)
+
+
+neg_sil_index_comp.man <- which(sil_comp.man[, "sil_width"] < 0)
+sil_comp.man[neg_sil_index_comp.man, , drop = FALSE]
+
+```
+For Complete linkage + Manhattan, the solution at k=4 shows modest quality (average silhouette 0.16) and a micro-cluster (n=6). Reducing to
+k=3 reduces the negative silhouettes and makes the clusters more compact and interpretable. Therefore, we adopt k=3 as our primary choice;
+
+```{r}
+grp.comp.man.k3 <- cutree(res.comp.man, k = 3)
+
+sil_comp.man.k3 <- silhouette(grp.comp.man.k3, manh.D)
+
+silinfo_comp.man.k3 <- list(
+  avg.width       = mean(sil_comp.man.k3[, "sil_width"]),
+  clus.avg.widths = tapply(sil_comp.man.k3[, "sil_width"], grp.comp.man.k3, mean)
+)
+
+silinfo_comp.man.k3$avg.width
+silinfo_comp.man.k3$clus.avg.widths
+table(grp.comp.man.k3)   
+
+fviz_silhouette(
+  sil_comp.man.k3,
+  palette = "jco",
+  ggtheme = theme_classic(),
+  print.summary = TRUE
+) + labs(
+  subtitle = "H.C. - Complete linkage method and Manhattan distance, K=3",
+  cex.sub  = 0.5
+)
+
+neg_sil_index_comp.man.k3 <- which(sil_comp.man.k3[, "sil_width"] < 0)
+sil_comp.man.k3[neg_sil_index_comp.man.k3, , drop = FALSE]
+```
+For Complete+Manhattan we adopt k = 3 as the main choice: it produces more compact groups than k=4
+
+```{r}
+comp.man_stats_k3 <- cluster.stats(manh.D, grp.comp.man.k3)
+comp.man_stats_k3$dunn
+```
+The value, low in absolute terms, confirms a moderate separation between the clusters, in line with the average silhouette (0.19).
+```{r}
+comp.man_stats_k4 <- cluster.stats(manh.D, grp.comp.man.k4)
+comp.man_stats_k4$dunn
+```
+Between k=3 and k=4, we choose k=3: the average silhouette is higher (0.19 vs. 0.16) and the dubious assignments decrease. The Dunn index is slightly higher at k=4 (0.030 vs. 0.026), but the advantage is limited and influenced by the micro-cluster (n≈6). We therefore keep k=3 as the final configuration.
+
+
+```{r}
+stopifnot(length(country_fac) == length(grp.comp.man.k3))
+
+cm_compman_k3_counts <- table(country_fac, grp.comp.man.k3, useNA = "ifany")
+cm_compman_k3_props  <- round(prop.table(cm_compman_k3_counts, 1), 3)
+
+addmargins(cm_compman_k3_counts)  
+cm_compman_k3_props
+```
+```{r}
+ok <- !is.na(country_fac)
+
+ari_compman_k3 <- mclust::adjustedRandIndex(country_fac[ok], grp.comp.man.k3[ok])
+ari_compman_k3
+```
+```{r}
+D_val <- as.dist(as.matrix(manh.D)[ok, ok])
+vi_compman_k3 <- fpc::cluster.stats(D_val,
+                                    clustering     = as.integer(country_fac[ok]),
+                                    alt.clustering = as.integer(grp.comp.man.k3[ok]))$vi
+vi_compman_k3
+```
+External validation against “country” shows a low alignment (ARI≈0.05; VI≈1.24): the clusters are cross-country and mainly capture price/volume/seasonality differences, not geography.
+
+## 3.2.2.1.5 Centroid linkage method and Euclidean distance
+```{r}
+set.seed(1); fviz_nbclust(Xs, FUN = hcut, method = "silhouette", k.max = 8,
+                          hc_method = "centroid", hc_metric = "euclidean") +
+  labs(subtitle = "H.C. - Centroid linkage method and Euclidean distance", cex.sub = 0.5)
+
+```
+```{r}
+eucl.D       <- dist(Xs, method = "euclidean")
+res.cent.eu  <- hclust(eucl.D, method = "centroid")
+
+grp.cent.eu <- cutree(res.cent.eu, k = 2)
+table(grp.cent.eu)
+
+
+fviz_dend(res.cent.eu, k = 2, cex = 0.5,
+          k_colors = c("#1B9E77", "#D95F02"),
+          color_labels_by_k = TRUE, rect = TRUE) +
+  labs(title = "Dendrogram",
+       subtitle = "H.C. - Centroid linkage method and Euclidean distance, K=2",
+       cex.sub = 0.5)
+
+cor(as.numeric(eucl.D), as.numeric(cophenetic(res.cent.eu)))
+
+```
+
+With Centroid–Euclidean, the silhouette curve suggests k=2 (Si≈0.72), but the dendrogram cuts 798 vs. 2, highlighting that the method is isolating two outliers rather than discovering useful segments. The Cophenetic correlation is good (≈0.77), but the partition is impractical; we therefore keep the Average/Complete solutions as the primary ones and report Centroid only as a sensitivity check.
+
+```{r}
+grp.cent.eu4 <- cutree(res.cent.eu, k = 4)
+table(grp.cent.eu4)
+
+fviz_dend(res.cent.eu, k = 4, cex = 0.5,
+          k_colors = c("#1B9E77", "#D95F02", "#7570B3", "#E7298A"),
+          color_labels_by_k = TRUE, rect = TRUE) +
+  labs(title = "Dendrogram",
+       subtitle = "H.C. - Centroid linkage method and Euclidean distance, K=4",
+       cex.sub = 0.5)
+
+```
+Forcing k=4 results in three microclusters (1 unit each): the method isolates outliers rather than discovers segments. Therefore, we skip the internal/external validation and keep the Average/Complete solutions as the primary ones; Centroid–Euclidean is only used as a sensitivity check.
+
+
+## 3.2.2.1.6 Centroid linkage method and Manhattan distance
+```{r}
+set.seed(1)
+fviz_nbclust(Xs, FUN = hcut, method = "silhouette", k.max = 8,
+             hc_method = "centroid", hc_metric = "manhattan") +
+  labs(subtitle = "H.C. - Centroid linkage method and Manhattan distance", cex.sub = 0.5)
+```
+```{r}
+manh.D        <- dist(Xs, "manhattan")
+res.cent.man  <- hclust(manh.D, method = "centroid")
+k <- 4
+grp.cent.man <- cutree(res.cent.man, k)
+
+table(grp.cent.man)
+fviz_dend(res.cent.man, k = k, cex = 0.5,
+          k_colors = c("#1B9E77","#D95F02","#7570B3","#E7298A")[1:k],
+          color_labels_by_k = TRUE, rect = TRUE) +
+  labs(title = "Dendrogram",
+       subtitle = paste0("H.C. - Centroid linkage method and Manhattan distance, K=", 4),
+       cex.sub = 0.5)
+```
+The method produces extreme partitions: at k=4, three singletons appear (797/1/1/1). This is a well-known effect of centroid linkage, particularly sensitive to outliers and poorly suited to Manhattan distance (inversions may occur in the dendrogram and cuts that isolate atypical points instead of segmenting).
+Therefore, we do not use Centroid+Manhattan for operational segmentation.
+
+## 3.2.2.1.7 Ward’s (minimum deviance) method 
+```{r}
+set.seed(1)
+nb_ward_eu <- NbClust(as.matrix(Xs), distance="euclidean", min.nc=2, max.nc=8, method="ward.D2", index="all")
+z_nbclust(nb_ward_eu)+ labs(subtitle="H.C. - Ward's method (Euclidean distance)", cex.sub=0.5)
+
+
+```
+
+```{r}
+eucl.D    <- if (exists("eucl.D")) eucl.D else dist(Xs, method = "euclidean")
+res.w.e   <- hclust(eucl.D, method = "ward.D2")
+
+grp.w.e <- cutree(res.w.e, k = 3)
+table(grp.w.e)
+
+fviz_dend(res.w.e, k = 3, cex = 0.5,
+          k_colors = c("#2E9FDF", "purple", "#FC4E07"),
+          color_labels_by_k = TRUE,
+          rect = TRUE) +
+  labs(title = "Dendrogram",
+       subtitle = "H.C. - Ward's method, K=3",
+       cex.sub = 0.5)
+
+cor(as.numeric(eucl.D), as.numeric(cophenetic(res.w.e)))
+
+```
+With Ward.D2–Euclidean, the Hubert and Dindex indices indicate an optimal range of k=3–4. The cut at k=3 generates well-defined clusters (383/357/60) and no singletons; the Cophenetic correlation is moderate (≈0.45). We adopt k=3 as the main configuration.
+```{r}
+pairs(as.data.frame(Xs),
+      gap = 0,
+      pch = as.integer(grp.w.e),
+      main = "Standardized space\nH.C. - Ward's method, K=3",
+      cex.main = 0.7,
+      col = c("#2E9FDF", "purple", "#E7B800")[grp.w.e])
+
+```
+
+```{r}
+grp.w.e <- cutree(res.w.e, k = 3)
+
+fviz_cluster(
+  list(data = Xs, cluster = grp.w.e),
+  palette         = c("#2E9FDF", "purple", "#E7B800"),
+  ellipse.type    = "convex",
+  geom            = "point",
+  repel           = TRUE,
+  show.clust.cent = FALSE,
+  ggtheme         = theme_minimal()
+) +
+  labs(
+    title    = "PCs space",
+    subtitle = "H.C. - Ward's method (Euclidean distance), K=3",
+    cex.sub  = 0.5
+  )
+
+```
+With Ward (Euclidean) at k=3, the PC map shows a clean structure: two central groups that touch but remain distinguishable and, further to the right, a compact and distant niche. The pairs plot clarifies why: what really separates are the price and share/volume variables (in particular log_UnitPrice, z_UnitPrice_in_SKU and qty_share_inv), while seasonality practically does not shift the balance. In practice, cluster 1 has a “value/volume” profile with lower prices and greater dispersion in quantities; cluster 2 is the “core”, with average levels and more regular behavior; cluster 3 is a “premium” niche, with high incidence and often higher prices, which deserves dedicated rules. The numbers (383/357/60) confirm the interpretation: two load-bearing blocks and a real niche, not an artifact. The indices (Hubert/Dindex) point to the 3–4 zone, but k=3 is the most readable and operational choice.
+
+## Internal validation measures: silhouette width and Dunn index
+```{r}
+
+sil_w.e <- silhouette(grp.w.e, eucl.D)
+
+silinfo_w.e <- list(
+  avg.width        = mean(sil_w.e[, "sil_width"]),
+  clus.avg.widths  = tapply(sil_w.e[, "sil_width"], grp.w.e, mean)
+)
+silinfo_w.e$avg.width
+silinfo_w.e$clus.avg.widths
+
+fviz_silhouette(sil_w.e, palette = "jco", ggtheme = theme_classic()) +
+  labs(subtitle = "H.C. - Ward's linkage method, K=3", cex.sub = 0.5)
+
+neg_sil_index_w.e <- which(sil_w.e[, "sil_width"] < 0)
+sil_w.e[neg_sil_index_w.e, , drop = FALSE]
+
+```
+
+```{r}
+w.e_stats <- cluster.stats(eucl.D, grp.w.e)
+w.e_stats$dunn
+
+```
+Ward.D2 (Euclidean), k=3. Average silhouette 0.20 (moderate structure). Cluster 2 is the most compact (Sī 0.28), cluster 1 shows intermediate quality (Sī 0.15), while cluster 3 is weak (Sī 0.01) with numerous negative silhouettes: a real niche but close to the larger clusters. The Dunn index = 0.038 confirms a limited separation.
+
+## External validation measures: confusion matrix, correct Rand index, Meila’s IV index
+```{r}
+cm_w_e_counts <- table(country_fac, grp.w.e, useNA = "ifany")
+cm_w_e_counts
+round(prop.table(cm_w_e_counts, 1), 3) 
+```
+
+```{r}
+ok <- !is.na(country_fac)                
+D_val <- as.dist(as.matrix(eucl.D)[ok, ok])
+
+ari_w_e  <- mclust::adjustedRandIndex(country_fac[ok], grp.w.e[ok])
+vi_w_e   <- fpc::cluster.stats(D_val,
+                               clustering     = as.integer(country_fac[ok]),
+                               alt.clustering = as.integer(grp.w.e[ok]))$vi
+
+ari_w_e; vi_w_e
+```
+The confusion matrix shows that the clusters do not follow geography: many countries almost all fall into cluster 2 (USA, Greece, UAE, etc.), others are mixed 1–2 (EIRE, Germany, UK), and in some cases a share appears in cluster 3 (Australia 75% in cluster 3; Netherlands with a significant presence in cluster 3). The United Kingdom, which weighs heavily, is practically bimodal between 1 and 2 with a small tail in cluster 3: a sign that country is not the driver of the groups.
+
+The indices confirm this: ARI ≈ 0.024 (almost zero) and VI ≈ 1.43 (high) indicate low concordance between the country partition and the Ward cluster.
+
+## 3.2.2.2 Partitional method
+## 3.2.2.2.1 K-means
+
+```{r}
+set.seed(1)
+nb_km <- NbClust(as.matrix(Xs),
+                 distance = "euclidean",
+                 min.nc   = 2, max.nc = 8,
+                 method   = "kmeans",
+                 index    = "all")
+
+nb_km$Best.nc[1, ] <- as.numeric(nb_km$Best.nc[1, ])
+
+z_nbclust(nb_km) +
+  labs(subtitle = "Partitional clustering - K-means")
+```
+```{r}
+set.seed(1)
+fviz_nbclust(Xs, kmeans, method = "wss") +
+  geom_vline(xintercept = 3, linetype = 2) +
+  labs(title = "Elbow method: optimal number of clusters K=3",
+       subtitle = "Partitional clustering - K-means")
+```
+```{r}
+set.seed(1)
+km_res <- kmeans(Xs, centers = 3, nstart = 25)
+cl <- km_res$cluster
+
+idx_used <- as.integer(rownames(Xs))  
+
+df_num <- df[idx_used, sapply(df, is.numeric), drop = FALSE]
+
+stopifnot(nrow(df_num) == length(cl))
+
+agg_km <- aggregate(df_num, by = list(cluster = factor(cl)), FUN = function(x) mean(x, na.rm = TRUE))
+agg_km
+
+dd <- cbind(df[idx_used, , drop = FALSE], cluster = cl)
+head(dd)
+
+```
+
+```{r}
+
+pairs(df_num,
+      gap = 0,
+      pch = as.integer(cl),
+      main = "Original space\nP.C. - K-means method, K=3",
+      cex.main = 1,
+      col = c("#2E9FDF", "purple", "#E7B800")[cl])
+
+```
+```{r}
+grp.km3  <- km_res$cluster
+
+fviz_cluster(
+  list(data = Xs, cluster = grp.km3),
+  palette         = c("#2E9FDF", "purple", "#E7B800"),
+  ellipse.type    = "convex",
+  geom            = "point",
+  repel           = TRUE,
+  show.clust.cent = FALSE,
+  ggtheme         = theme_minimal()
+) +
+  labs(
+    title    = "PCs space",
+    subtitle = "P.C. - K-means method, K=3",
+    cex.sub  = 0.5
+  )
+```
+For K-means, the choice of the number of clusters is quite clear: both the majority of   NbClust   criteria and the   Elbow   chart identify   k = 3   as the equilibrium point, with a marked elbow and the maximum "votes" in three clusters. The Hubert/Dindex indices remain consistent with this interpretation, indicating the same 3–4 range but without calling into question the parsimony of k = 3.
+
+The resulting segmentation is also understandable on an operational level. The averages table reveals a first group with   low average price and very high volumes  : here, the quantity is significantly higher than average and the unit price is low; this is the classic   value/volume   profile, which supports most of the overall spending by leveraging the units sold. A second group is at the opposite extreme, with   higher price and lower volumes  : spending per line remains similar, but is driven by price rather than quantity; this is the   premium   profile, which should be treated with attention to pricing and margins. The third group acts as a hinge:   intermediate price and low volumes  , a "core" segment that pushes neither quantity nor price, suitable for standard tactics. The graphs confirm this interpretation: in the space of the first components, the three polygons are separated by a normal contact zone at the boundary, while the pairs plot clearly shows that price (UnitPrice, z\_UnitPrice\_in\_SKU) and quantity/quota   are the main determinants of price cuts; seasonality varies but does not drive the segmentation.
+
+In summary,   k = 3   for K-means returns three stable and interpretable profiles: a   value/volume   cluster to work on with promotions and availability, a   premium   cluster to protect on price and mix, and a   core   cluster for standard initiatives. The structure is consistent with what we saw with Ward (three sensible groups, two "core" groups, and a niche), so we can present K-means as an   independent confirmation   of the segmentation identified with the aggregative approach.
+
+
+## Internal validation measures: silhouette width and Dunn index
+```{r}
+eucl.D <- if (exists("eucl.D")) eucl.D else dist(Xs, method = "euclidean")
+
+sil_km <- silhouette(km_res$cluster, eucl.D)
+
+silinfo <- list(
+  avg.width       = mean(sil_km[, "sil_width"]),
+  clus.avg.widths = tapply(sil_km[, "sil_width"], km_res$cluster, mean)
+)
+silinfo$avg.width
+silinfo$clus.avg.widths
+
+fviz_silhouette(sil_km, palette = "jco", ggtheme = theme_classic()) +
+  labs(subtitle = "P.C. - K-means method, K=3", cex.sub = 0.5)
+
+neg_sil_index_km <- which(sil_km[, "sil_width"] < 0)
+sil_km[neg_sil_index_km, , drop = FALSE]
+
+```
+```{r}
+
+km_stats <- cluster.stats(eucl.D, km_res$cluster)
+km_stats$dunn
+```
+Average silhouette = 0.22 → moderate structure, not "sharp." Clusters exist, but the boundaries are soft.
+Dunn = 0.0248 → low separation (consistent with silhouette ≈0.22)
+
+## External validation measures: confusion matrix, correct Rand index, Meila’s IV index
+```{r}
+
+cm_km_counts <- table(country_fac, km_res$cluster, useNA = "ifany")
+cm_km_counts
+round(prop.table(cm_km_counts, 1), 3)   
+
+
+ok    <- !is.na(country_fac)
+eu_ok <- as.dist(as.matrix(dist(Xs, "euclidean"))[ok, ok])
+
+ari_km <- adjustedRandIndex(country_fac[ok], km_res$cluster[ok])
+vi_km  <- cluster.stats(eu_ok,
+                        clustering     = as.integer(country_fac[ok]),
+                        alt.clustering = as.integer(km_res$cluster[ok]))$vi
+
+ari_km; vi_km
+
+```
+The country table shows that there is no 1:1 mapping between nation and cluster. The indices confirm this: ARI ≈ 0.025 (almost zero) and VI ≈ 1.54 (high) indicate low concordance between segmentation and country.
+The clusters do not depend on the country (and this is consistent with our idea of behavioral segmentation).
+
+## 3.2.2.2.2 Partitioning around medoids (PAM) method and Euclidean distance
+```{r}
+set.seed(1)
+fviz_nbclust(Xs, FUNcluster = cluster::pam, method = "wss") +
+  geom_vline(xintercept = 3, linetype = 2) +
+  labs(
+    title    = "Elbow method: optimal number of clusters K=3",
+    subtitle = "P.C. - K-medoids (PAM) with Euclidean distance",
+    cex.sub  = 0.5
+  )
+```
+```{r}
+set.seed(1)
+fviz_nbclust(Xs, FUNcluster = cluster::pam, method = "silhouette") +
+  labs(
+    title    = "Silhouette method — Optimal number of clusters K=3",
+    subtitle = "P.C. - K-medoids (PAM) with Euclidean distance",
+    cex.sub  = 0.5
+  )
+```
+```{r}
+set.seed(1)
+fviz_nbclust(Xs, FUNcluster = cluster::pam, method = "gap_stat", nboot = 150) +
+  labs(
+    title    = "Gap statistic method — Optimal number of clusters K=1",
+    subtitle = "P.C. - K-medoids (PAM) with Euclidean distance",
+    cex.sub  = 0.5
+  )
+```
+  Elbow (WSS)   – The "elbow" is at k = 3. This means that when going from 2→3, the reduction in internal inertia is still "good," while beyond that the gain becomes increasingly marginal. Operationally, k=3 is the cost/benefit balance point and remains consistent with K-means and Ward.
+
+  Silhouette   – The peak is at k = 2 (~0.21), then k = 3 drops (≈0.19), and beyond that it fluctuates slightly. This suggests that the average separation between groups is not very strong and that with two clusters the boundaries are slightly clearer; with three, you get more detail but accept some overlap.
+
+  Gap statistic   – indicates k = 1: in practice, compared to a "random" reference, the cluster structure is weak; it finds no solid evidence of multiple groups. This is the most conservative criterion and often penalizes datasets with soft/gradual separations.
+```{r}
+
+set.seed(123)
+pam_res <- pam(Xs, k = 3)   
+
+print(pam_res)
+pam_res$clusinfo            
+
+cc <- pam_res$cluster
+
+pairs(df_num,
+      gap = 0,
+      pch = as.integer(cc),
+      main = "Original space\nP.C. - K-medoids (PAM, Euclidean), K=3",
+      cex.main = 0.7,
+      col = c("#2E9FDF", "purple", "#E7B800")[cc])
+
+
+```
+```{r}
+
+fviz_cluster(
+  list(data = Xs, cluster = cc),
+  palette         = c("#2E9FDF", "purple", "#E7B800"),
+  ellipse.type    = "t",
+  geom            = "point",
+  repel           = TRUE,
+  show.clust.cent = FALSE,
+  ggtheme         = theme_minimal()
+) +
+  labs(
+    title    = "PCs space",
+    subtitle = "P.C. - K-medoids (PAM, Euclidean distance), K=3",
+    cex.sub  = 0.5
+  )
+
+```
+With PAM (K-medoids) at k=3, we obtain three segments well distributed in terms of number (about 1/3 each). Internal cohesion is reasonable: the groups are not extremely close, but not random either. The separation is asymmetric: two clusters are more similar, while the third is more isolated/particular (the "characteristic" one, which is best treated separately).
+
+In the pairwise plots in the original space, we see that the clouds overlap on many variables; the differences emerge especially in price/quantity and some seasonal components. In the principal components plane, the three ellipses are visible: a more "lower/compact" cluster, a central and diffuse one (which acts as a bridge), and a higher one with a more distinctive profile—consistent with the greater separation measured.
+
+The 3-group structure is present, but the boundaries are soft. It is perfect for "light" operational segmentation (messages, promotions, assortment, commercial priorities), not for rigid decisions.
+
+## Internal validation measures: silhouette width and Dunn index
+```{r}
+ 
+silinfo_pam <- pam_res$silinfo
+
+silinfo_pam$avg.width
+
+fviz_silhouette(
+  pam_res,
+  palette  = "jco",
+  ggtheme  = theme_classic()
+) + labs(
+  subtitle = "P.C. - K-medoids method and Euclidean distance, K=3",
+  cex.sub  = 0.5
+)
+
+silinfo_pam$clus.avg.widths
+
+neg_sil_index_pam <- which(silinfo_pam$widths[, "sil_width"] < 0)
+silinfo_pam$widths[neg_sil_index_pam, , drop = FALSE]
+
+```
+
+```{r}
+
+D_pam <- dist(Xs, method = "euclidean")
+pam_stats <- cluster.stats(D_pam, pam_res$cluster)
+pam_stats$dunn
+
+
+```
+In summary, PAM (K-medoids) clustering with K=3 does not compare favorably with the other tested solutions. The average silhouette of 0.19 immediately reveals a barely sketchy structure: the groups exist, but the boundaries are blurred. The detail per cluster confirms this: cluster 2 is the most fragile (average silhouette ~0.07), with many borderline or even poorly assigned points; clusters 1 and 3 are a bit more compact (≈0.24 and ≈0.23), but still far from a clear separation. The Dunn index is also very low (≈0.009), a sign that the distance between the groups is not sufficiently large compared to the internal dispersion: in practice, the clusters tend to overlap.
+
+## External validation measures: confusion matrix, correct Rand index, Meila’s IV index
+
+```{r}
+
+
+
+cm_pam_counts <- table(country_fac[ok], pam_res$cluster[ok])
+cm_pam_props  <- round(prop.table(cm_pam_counts, 1), 3)
+
+cm_pam_counts
+cm_pam_props
+
+ari_pam <- mclust::adjustedRandIndex(
+  as.integer(country_fac[ok]),
+  as.integer(pam_res$cluster[ok])
+)
+ari_pam
+
+D_ok <- dist(Xs[ok, ], method = "euclidean")
+
+vi_pam <- fpc::cluster.stats(
+  D_ok,
+  clustering     = as.integer(country_fac[ok]),
+  alt.clustering = as.integer(pam_res$cluster[ok])
+)$vi
+vi_pam
+
+
+
+```
+Confusion matrix (counts): Countries are distributed across all three clusters without a clear pattern.
+Adjusted Rand Index (ARI ≈ 0.0095): practically close to zero → the agreement between the PAM clusters and the Country variable is no better than chance.
+Meilă's Variation of Information (VI ≈ 1.61): high value → the two partitions (cluster vs. country) share little information.
+Nationality does not explain the clusters found by PAM.
+
+
+## 3.2.2.2.3 Partitioning around medoids (PAM) method and Manhattan distance
+```{r}
+set.seed(123)
+fviz_nbclust(Xs, cluster::pam, method = "wss",       diss = dist(Xs, method="manhattan")) +
+  geom_vline(xintercept = 3, linetype = 2) +
+  labs(title="Elbow — K=3", subtitle="P.C. - K-medoids (PAM), Manhattan", cex.sub=0.5)
+
+fviz_nbclust(Xs, cluster::pam, method = "silhouette", diss = dist(Xs, method="manhattan")) +
+  labs(title="Silhouette — optimal K", subtitle="P.C. - K-medoids (PAM), Manhattan", cex.sub=0.5)
+
+set.seed(123)
+fviz_nbclust(Xs, cluster::pam, method = "gap_stat", nboot = 150,
+             diss = dist(Xs, method="manhattan")) +
+  labs(title="Gap statistic — optimal K", subtitle="P.C. - K-medoids (PAM), Manhattan", cex.sub=0.5)
+
+
+```
+Elbow (WSS) — A rather sharp bend is visible around K = 3: going from 2→3, the reduction in WSS is marked, then the decline becomes gradually slower. This indicates that three medoids capture most of the compressible structure; beyond that, the gains are marginal.
+
+Silhouette — The maximum peak is at K = 2 (≈0.21), with a value very close to K = 3 (≈0.20) and then a decline. Translation: two clusters offer the slightly cleaner average separation, but K = 3 is nearly equivalent and therefore plausible, especially if alignment with other tested methods is needed.
+
+Gap statistic — suggests K = 1 (dashed line on the left): essentially, it says that, compared to a "random" reference, the cluster structure is not very strong. This is not uncommon in noisy/overlapping data; the gap is deliberately conservative.
+
+
+```{r}
+
+pam_res_man <- cluster::pam(Xs, k = 3, metric = "manhattan")
+cl_pam_man  <- pam_res_man$clustering
+
+fviz_cluster(
+  list(data = Xs, cluster = cl_pam_man),
+  palette         = c("#2E9FDF","purple","#E7B800"),
+  ellipse.type    = "convex",
+  geom            = "point",
+  repel           = TRUE,
+  show.clust.cent = FALSE,
+  ggtheme         = theme_minimal()
+) +
+  labs(title="PCs space", subtitle="P.C. - K-medoids (PAM), Manhattan, K=3", cex.sub=0.5)
+
+pairs(Xs, gap=0, pch=cl_pam_man,
+      main="Original space\nP.C. - K-medoids (PAM), Manhattan, K=3", cex.main=0.7,
+      col=c("#2E9FDF","purple","#E7B800")[cl_pam_man])
+
+
+```
+Cl.1 (light blue): concentrated in the lower left (Dim1<0, Dim2<0), therefore profiles with combinations of variables that push toward more negative values of the first components—typically lower price/unit levels and moderate quantity.
+
+Cl.2 (purple): is the most widespread: it extends from the left quadrant to the right, a sign that includes heterogeneous cases. It is the group that "invades" the other two: this is where the overlap occurs.
+
+Cl.3 (yellow): further to the right (Dim1>0) and around Dim2≈0–1; often corresponds to patterns with higher quantities/economic values or greater "weight" in some features (e.g., quantity share).
+
+## Internal validation measures: silhouette width and Dunn index
+```{r}
+Manh.D <- dist(Xs, method = "manhattan")
+
+grp.pam.man  <- pam_res_man$clustering
+
+sil_pam_man <- silhouette(grp.pam.man, Manh.D)
+
+silinfo_pam_man_avg   <- mean(sil_pam_man[, "sil_width"])
+silinfo_pam_man_bycl  <- aggregate(sil_pam_man[, "sil_width"],
+                                   list(cluster = grp.pam.man), mean)
+names(silinfo_pam_man_bycl)[2] <- "ave.sil.width"
+
+neg_idx_pam_man <- which(sil_pam_man[, "sil_width"] < 0)
+neg_sil_pam_man <- sil_pam_man[neg_idx_pam_man, , drop = FALSE]
+
+fviz_silhouette(pam_res_man, palette = "jco", ggtheme = theme_classic()) +
+  labs(subtitle = "P.C. – K-medoids (PAM) con distanza Manhattan, K=3", cex.sub = 0.5)
+
+dunn_pam_man <- cluster.stats(Manh.D, grp.pam.man)$dunn
+
+silinfo_pam_man_avg
+silinfo_pam_man_bycl
+head(neg_sil_pam_man, 10)
+dunn_pam_man
+
+```
+Overall quality (average silhouette ≈ 0.20)
+A value around 0.20 indicates moderate-weak separation: clusters exist, but they are not very clear and there is some overlap between groups.
+
+Quality by cluster
+Cluster 2 → ave.sil.width ≈ 0.22 (the best of the three): it is the most internally consistent.
+Cluster 1 → ≈ 0.19: fair but not very clean.
+Cluster 3 → ≈ 0.17: the "softest," therefore with greater assignment ambiguity.
+
+Silhouette plot
+Tails below zero are visible in all three groups (especially in 2 and 3): this means that a non-negligible portion of points would be closer to the neighboring cluster than to their own.
+
+Dunn index ≈ 0.021
+Low value: inter-cluster separation vs. Intra-cluster compactness is not high. This is consistent with the silhouette: the clusters are present but close together and with non-homogeneous densities.
+
+## External validation measures: confusion matrix, correct Rand index, Meila’s IV index
+
+```{r}
+cm_pam_man_counts <- table(country_fac, grp.pam.man)
+cm_pam_man_props  <- round(prop.table(cm_pam_man_counts, 1), 3)
+
+cm_pam_man_counts
+cm_pam_man_props
+
+ari_pam_man <- adjustedRandIndex(as.integer(country_fac), as.integer(grp.pam.man))
+
+vi_pam_man <- cluster.stats(Manh.D,
+                            clustering     = as.integer(country_fac),
+                            alt.clustering = as.integer(grp.pam.man))$vi
+
+ari_pam_man
+vi_pam_man
+
+```
+With PAM + Manhattan distance, the clusters do not reflect the customer's country. Country information does not explain the emerging structure.
+
+## 3.2.2.3 Soft clustering approach
+## 3.2.2.3.1 Model based-clustering
+```{r}
+
+cols <- c("#1B9E77","#D95F02","#7570B3","#66A61E","#E7298A",
+          "#E6AB02","#A6761D","#666666")
+pairs(as.data.frame(Xs), gap=0, pch=16,
+      col = cols[as.integer(country_fac)],
+      main = "Xs (standardizzato) colorato per Country")
+
+```
+The pairs plot visually confirms what you saw in the external validations (low ARI/VI): the Country variable does not generate distinct natural clusters in your standardized Xs space; cross-country differences, if any, are weak compared to intra-country variability and patterns driven by SKUs, prices, and seasonality.
+
+Different Parsimonious Gaussian mixtures are fitted on the standardized data by using the function Mclust() in R.
+
+```{r}
+set.seed(123)
+
+mod <- Mclust(Xs, G = 1:8)   
+
+summary(mod$BIC)
+
+summary(mod)  
+
+plot(mod, what = "BIC",
+     ylim = range(mod$BIC, na.rm = TRUE),
+     legendArgs = list(x = "bottomleft"))
+
+fviz_mclust(mod, what = "BIC", palette = "jco")
+
+head(round(mod$z, 6), 15)
+
+head(mod$classification, 15)
+
+grp.gmm <- mod$classification
+table(grp.gmm)
+```
+We applied Gaussian Mixture Models to the standardized data (the same variables as Xs, without the external variable). The model automatically chooses how many components and what shape to give to the cluster distributions by comparing many variants using the BIC.
+
+Model Selection
+
+The BIC plot shows that the configuration with 7 components and a VVI structure offers the best overall compromise (peaked line and annotation "Best model: VVI | Optimal clusters: n = 7").
+
+VVI means: diagonal covariances, different volumes and shapes per cluster (therefore different amplitudes along each variable), but without rotations—in practice, ellipses aligned with the axes that can be "wider or narrower" variable by variable, cluster by cluster.
+
+Overall, the model has a log-likelihood of ≈ −4116.6, BIC ≈ −8834.7, and ICL ≈ −8895.2. The ICL also penalizes overlap between components and, despite being more severe, remains aligned: it does not push toward solutions with far fewer clusters, so the 7-component model appears consistent.
+
+The posterior probability matrices show that for many observations, the probability of belonging to the assigned cluster is very high (often > 0.95), a sign that the model distinguishes between real and non-random groups. The group sizes are unbalanced but not extreme: [137, 138, 120, 124, 74, 120, 87] (total 800). Therefore, there are a couple of smaller clusters that capture "niche" behaviors. The 7-component model suggests that, behind the three macro-groups seen with K=3, there exist sub-segments with very different variances on some variables (e.g., quantity, unit price, seasonal indicators).
+```{r}
+sX <- Xs
+
+pairs(
+  sX,
+  gap  = 0,
+  pch  = 16,
+  col  = as.factor(mod$classification),
+  cex.main = 0.9,
+  main = "Original space\nModel-based clustering — VVI Gaussian mixture, K = 7"
+)
+
+fviz_mclust(
+  mod,
+  what      = "classification",
+  geom      = "point",
+  pointsize = 1.3,
+  palette   = c("#2E9FDF","#E7B800","#FC4E07","#00A087","#7E57C2","#00BA38","#F8766D"),
+  main      = "PCs space"
+) +
+  labs(subtitle = "Model-based clustering — VVI Gaussian mixture, K = 7")
+
+fviz_mclust(
+  mod,
+  what    = "uncertainty",
+  palette = "jco",
+  main    = "PCs space — Uncertainty"
+) +
+  labs(subtitle = "Model-based clustering — VVI Gaussian mixture, K = 7")
+
+unc <- mod$uncertainty
+summary(unc)
+idx_uncertain <- which(unc > 0.20)  
+length(idx_uncertain); head(idx_uncertain)
+
+```
+The GMM-VVI at K = 7 manages to capture non-spherical structures that K-means/HC struggled to separate. We have:
+- a very diverse high-value group (C3),
+- 2–3 tightly packed core groups (C1, C2, C6) with distinct patterns,
+- 3 partially overlapping intermediate groups (C4–C5–C7) that require interpretations of the original variables (e.g., quantity/price combinations and seasonality) for commercial profiling.
+
+## Internal validation measures: silhouette width and Dunn index
+
+```{r}
+    
+D <- dist(Xs, method = "euclidean")
+sil_gmm <- silhouette(grp.gmm, D)
+
+fviz_silhouette(sil_gmm, palette = "jco", ggtheme = theme_classic()) +
+  labs(subtitle = "Model-based (GMM VVI), K=7", cex.sub = 0.5)
+
+mean_sil_overall <- mean(sil_gmm[, "sil_width"])
+sil_by_cluster <- aggregate(sil_gmm[, "sil_width"],
+                            by = list(cluster = grp.gmm),
+                            FUN = mean)
+mean_sil_overall
+sil_by_cluster
+
+neg_idx <- which(sil_gmm[, "sil_width"] < 0)
+neg_cases <- sil_gmm[neg_idx, , drop = FALSE]
+head(neg_cases)
+nrow(neg_cases)
+
+cs_gmm <- cluster.stats(d = D, clustering = grp.gmm)
+cs_gmm$dunn          
+cs_gmm$ch             
+cs_gmm$avg.silwidth   
+
+summary(mod$uncertainty)
+quantile(mod$uncertainty, c(.25,.5,.75,.90,.95,.99))
+order_unc <- order(mod$uncertainty, decreasing = TRUE)
+head(cbind(id = rownames(Xs)[order_unc], uncert = mod$uncertainty[order_unc]), 10)
+
+```
+The GMM finds structure, but not all segmentation is solid.
+
+## External validation measures: confusion matrix and correct Rand index
+```{r}
+tab_cnt <- table(country_fac, grp.gmm)
+tab_prop <- prop.table(tab_cnt, margin = 1)  
+tab_cnt
+round(tab_prop, 3)
+
+ext_stats <- cluster.stats(d = D, alt.clustering = as.numeric(country_fac),
+                           clustering = grp.gmm)
+
+ext_stats$corrected.rand  
+ext_stats$vi              
+
+
+```
+The country distribution is widely dispersed across all seven clusters.
+
+The United Kingdom (by far the most represented country in the dataset) is distributed across all clusters with very similar proportions (≈ 10–18% for each cluster): there is no "typical UK" cluster.
+
+Several countries with few cases end up concentrated in 1–2 clusters simply due to their sheer number (e.g., Japan entirely in cluster 1, the USA almost entirely in cluster 6), but these numbers are small and do not indicate a structural pattern.
+
+Some slight preferences appear (e.g., Germany more present in clusters 1–4; EIRE spread across 1–3 and 7), but no clear association dominates the picture.
+
+## 4. Conclusions
+
+At the end of the analysis process—which included univariate analysis of the variables, an exploratory phase with PCA, and a systematic comparison of hierarchical, partitional (k-means and PAM), and model-based (GMM) approaches on Euclidean and Manhattan distances—the solution that emerges as the most balanced and useful from an interpretative perspective is hierarchical clustering with complete linkage and Manhattan distance, with a number of clusters of k = 3.
+
+This choice does not stem from a single indicator, but from the convergence of multiple tests. First, the internal validation measures (specifically Silhouette, Dunn, and Connectivity) indicate that the data structure is weak-moderate: we do not observe clear, "natural" separations, but rather groups that are clearly distinguishable only when the k value is kept low. In this context, k = 3 represents the optimal balance point: further increasing the number of clusters quickly leads to the emergence of unstable micro-clusters of questionable practical utility, while reducing to k = 2 excessively flattens internal variability, mixing profiles that in subsequent descriptive analyses actually turn out to be significantly different.
+
+The Manhattan distance (L1), in combination with complete linkage, has proven particularly well-suited to the characteristics of the dataset: it is more robust against outliers and, compared to the Euclidean distance (L2), produces slightly clearer boundaries between clusters without forcing the sphericity of the clusters. Complete linkage, for its part, emphasizes the maximum distance between elements of different clusters and tends to produce more compact and well-separated partitions than the average distance (which produces more blurred boundaries) and, above all, than the single distance, which is often affected by the chaining phenomenon.
+
+The comparison with partitioning methods confirms the validity of the proposed solution. K-means and PAM perform in line with the hierarchical approach for small k numbers, but they do not surpass it in terms of cohesion/separation and sometimes show greater sensitivity to the initial choice of centers (k-means) or a tendency to form less regular clusters when the data geometry deviates from sphericity (PAM). Even on the model-based (GMM) front, although BIC-based selection suggests a seven-component solution, this partition is more fragmented and less readable in our application context: the groups tend to overlap and operational interpretation becomes complicated, without a proportional gain in internal metrics.
+
+Robustness tests further strengthen the recommendation. The results obtained with Manhattan are consistent with those based on Euclidean: changing metrics does not reverse the relative ordering of the solutions, a sign that the segmentation is not dependent on a contingent technical choice. Furthermore, checks performed after PCA show that the 3-cluster solution is not driven by a few dominant variables nor is it an artifact of scaling: the structure remains recognizable even when projecting the space into principal components, confirming the stability of the framework.
+
+Regarding external validation, the association with available labels (e.g., country) is negligible: the agreement indices are close to zero, indicating that the clusters capture a logic inherent to the data and not simply a geographical stratification. This element, far from weakening the proposal, clarifies the nature of the segmentation: it is not a summary of already known categories, but a structural discovery based on the joint behavior of the variables considered.
+
+In summary, we choose hierarchical complete-linkage with Manhattan distance and k = 3 because it offers the best compromise between quality, stability, and interpretability: it avoids the proliferation of small and unstable clusters, remains consistent across metrics and preprocessing, and yields three profiles that are clearly describable in subsequent analyses. It is a well-founded and, above all, operationally useful methodology because the resulting clusters are sufficiently distinct to guide conclusions and decisions, without falling into excessive granularity.
+
+Despite these strengths, it's important to remember that the structure is moderate: the clusters should be interpreted as practical segments rather than clear-cut natural categories.
+
+
+
