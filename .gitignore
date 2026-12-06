@@ -1,2 +1,24 @@
+# R session files
+.Rhistory
+.Rapp.history
+.RData
+.RDataTmp
+.Ruserdata
+
+# Credentials
+.Renviron
+.httr-oauth
+
+# Caches and knitr
+*_cache/
+/cache/
+*.utf8.md
+*.knit.md
+
+# RStudio
+.Rproj.user/
+rsconnect/
+
+# Data
 data/
 *.xlsx
